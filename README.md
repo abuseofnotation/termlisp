@@ -1011,7 +1011,8 @@ API:
   `zero?`, `even?`, `odd?`, `absurd`, `factorial`, `floor`, `ceiling`,
   `round`, `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `seq`, `first`,
   `rest`, `empty?`, `list`, `format`, `print`, `read-line`, `stdin`,
-  `string-join`, `string->list`, `list->string`, `load`, `remove`,
+  `string-join`, `string-length`, `string-ref`, `substring`,
+  `string->list`, `list->string`, `read-file`, `load`, `remove`,
   `provide`, `require`. `load`
   takes a file name — a relative one expands against the host's
   `default-directory` — and evaluates the file's forms into the running
@@ -1703,9 +1704,18 @@ the remaining input, and `read!` pops one character off the front and
 commits the rest. Characters are character codes (integers) and `eof` is
 `-1`.
 
-The prelude exposes `io-world`, `io-print`, `io-read-line` and `run-io`.
-Readers and writers are the same box type, so the erasing
-`f::TextReader` / `f::TextWriter` coercions are the identity.
+The prelude exposes `io-world`, `io-print`, `io-read-line`,
+`io-read-file` and `run-io`.  `read-file` is the primitive that reads a
+whole file; `io-read-file` is the IO action built on it, exactly as
+`io-read-line` wraps `read-line`, so a program that reads a file as an
+effect calls the action.  Readers and writers are the same box type, so
+the erasing `f::TextReader` / `f::TextWriter` coercions are the identity.
+
+Strings are indexed by character code: `string-ref`, `string->list` and
+`list->string` all use the same representation as the I/O runtime.
+`substring` takes a start and an end index, as R6RS does; the Aldor
+runtime's own `substring` (start plus length) lives on the emitted-code
+side and is not this primitive.
 
 ```lisp
 (do (x <- (Just 1))

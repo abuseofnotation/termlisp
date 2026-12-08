@@ -13,8 +13,9 @@
 ;; Characters are character codes (integers); `eof' is -1.  Strings are
 ;; Emacs strings.  Readers and writers are the same box type so the
 ;; erasing `f::TextReader' / `f::TextWriter' coercions are the identity.
-;; The last section registers the term-level primitives the prelude
-;; lifts into this monad.
+;; The last section registers the term-level primitives the language and
+;; the prelude use: the String primitives, the file and console effects,
+;; and the functions the prelude lifts into the State monad.
 
 ;;; Code:
 
@@ -257,25 +258,100 @@ Return a store handle for the file."
                (tl-io--cons-elements (car args) 'string-join)
                "")))
 
+;; A Character is a character code, the representation the I/O runtime
+;; already uses (`eof' is -1).  Indexing and `string->list' answer codes;
+;; `list->string' consumes them, so walking a string one character at a
+;; time needs no second representation.
+(tl-register-builtin 'string-length
+  (lambda (args)
+    (tl-check-one-arg args 'string-length)
+    (let ((s (car args)))
+      (unless (stringp s)
+        (signal 'termlisp-type-error
+                (list (format "string-length expects a String, got %S" s))))
+      (length s))))
+
+(tl-register-builtin 'string-ref
+  (lambda (args)
+    (unless (= (length args) 2)
+      (signal 'termlisp-type-error
+              (list (format "string-ref expects 2 arguments, got %d"
+                            (length args)))))
+    (let ((s (nth 0 args))
+          (index (nth 1 args)))
+      (unless (stringp s)
+        (signal 'termlisp-type-error
+                (list (format "string-ref expects a String, got %S" s))))
+      (unless (integerp index)
+        (signal 'termlisp-type-error
+                (list (format "string-ref expects an Int index, got %S" index))))
+      (unless (and (<= 0 index) (< index (length s)))
+        (signal 'termlisp-eval-error
+                (list (format "string-ref index %d out of range for a String of length %d"
+                              index (length s)))))
+      (aref s index))))
+
+(tl-register-builtin 'substring
+  (lambda (args)
+    (unless (= (length args) 3)
+      (signal 'termlisp-type-error
+              (list (format "substring expects 3 arguments, got %d"
+                            (length args)))))
+    (let ((s (nth 0 args))
+          (start (nth 1 args))
+          (end (nth 2 args)))
+      (unless (stringp s)
+        (signal 'termlisp-type-error
+                (list (format "substring expects a String, got %S" s))))
+      (unless (and (integerp start) (integerp end))
+        (signal 'termlisp-type-error
+                (list (format "substring expects Int bounds, got %S and %S"
+                              start end))))
+      (unless (and (<= 0 start) (<= start end) (<= end (length s)))
+        (signal 'termlisp-eval-error
+                (list (format "substring bounds %d..%d out of range for a String of length %d"
+                              start end (length s)))))
+      (substring s start end))))
+
 (tl-register-builtin 'string->list
-                     (lambda (args)
-                       (tl-check-one-arg args 'string->list)
-                       (let* ((s (car args)))
-                         (unless (stringp s)
-                           (signal 'termlisp-type-error
-                                   (list (format "string->list expects a string, got %S" s))))
-                         (tl-values-to-list (mapcar #'string (string-to-list s))))))
+  (lambda (args)
+    (tl-check-one-arg args 'string->list)
+    (let ((s (car args)))
+      (unless (stringp s)
+        (signal 'termlisp-type-error
+                (list (format "string->list expects a string, got %S" s))))
+      (tl-values-to-list (string-to-list s)))))
 
 (tl-register-builtin 'list->string
   (lambda (args)
     (tl-check-one-arg args 'list->string)
     (mapconcat (lambda (v)
-                 (unless (and (stringp v) (= (length v) 1))
+                 (unless (and (integerp v) (<= 0 v) (<= v (max-char)))
                    (signal 'termlisp-type-error
-                           (list (format "list->string expects single-character strings, got %S" v))))
-                 v)
+                           (list (format "list->string expects Character codes, got %S" v))))
+                 (char-to-string v))
                (tl-io--cons-elements (car args) 'list->string)
                "")))
+
+;; Reading a file is an effect, so the API a program should use is the
+;; IO action the prelude builds on this primitive -- `io-read-file' --
+;; exactly as `read-line' backs `io-read-line'.  A builtin cannot return
+;; a term-lisp closure, so the effect lives in a primitive and the
+;; monadic wrapper lives in the prelude.
+(tl-register-builtin 'read-file
+  (lambda (args)
+    (tl-check-one-arg args 'read-file)
+    (let ((file (car args)))
+      (unless (stringp file)
+        (signal 'termlisp-type-error
+                (list (format "read-file expects a String, got %S" file))))
+      (condition-case err
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name file))
+            (buffer-string))
+        (error
+         (signal 'termlisp-eval-error
+                 (list (format "read-file: %s" (error-message-string err)))))))))
 
 (tl-register-builtin 'format
                      (lambda (args)

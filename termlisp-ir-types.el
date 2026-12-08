@@ -553,20 +553,33 @@ whole program."
     (tl-tscheme (list a) (tl-tarrow a (tl-tbool)))))
 ;; `read-line' is nullary and answers the next line as a String.
 (tl-register-builtin-type 'read-line (tl-tscheme nil (tl-tstring)))
+;; `read-file' reads a whole file as a String.  Like `read-line' it is a
+;; primitive; the prelude's `io-read-file' is the IO action built on it.
+(tl-register-builtin-type 'read-file
+  (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tstring))))
 ;; The world handle is opaque: it is only ever threaded through the State
 ;; monad, so its type is kept fully general.
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'stdin (tl-tscheme (list a) a)))
-;; String helpers.  `string->list' answers single-character Strings (the
-;; runtime maps each character through `string'), so `list->string' consumes
-;; the same representation.
+;; String helpers.  A Character is a character code, the same
+;; representation the I/O runtime uses, so `string->list' answers Ints
+;; and `list->string' consumes them.
 (let ((a (tl-fresh-tvar)))
   (tl-register-builtin-type 'string-join
     (tl-tscheme (list a) (tl-tarrow (tl-tlist a) (tl-tstring)))))
 (tl-register-builtin-type 'string->list
-  (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tlist (tl-tstring)))))
+  (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tlist (tl-tint)))))
 (tl-register-builtin-type 'list->string
-  (tl-tscheme nil (tl-tarrow (tl-tlist (tl-tstring)) (tl-tstring))))
+  (tl-tscheme nil (tl-tarrow (tl-tlist (tl-tint)) (tl-tstring))))
+(tl-register-builtin-type 'string-length
+  (tl-tscheme nil (tl-tarrow (tl-tstring) (tl-tint))))
+(tl-register-builtin-type 'string-ref
+  (tl-tscheme nil (tl-tarrow (tl-tstring)
+                             (tl-tarrow (tl-tint) (tl-tint)))))
+(tl-register-builtin-type 'substring
+  (tl-tscheme nil (tl-tarrow (tl-tstring)
+                             (tl-tarrow (tl-tint)
+                                        (tl-tarrow (tl-tint) (tl-tstring))))))
 ;; `seq' evaluates its first argument for its effect and answers the second.
 (let ((a (tl-fresh-tvar)) (b (tl-fresh-tvar)))
   (tl-register-builtin-type 'seq

@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1073/1073.
+- `make test` — the full ERT suite, currently 1081/1081.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -92,6 +92,21 @@ The earlier comparison against `cats` was a design reference, not a
 dependency; it has been removed from the build and the user-facing docs.
 
 ## Completed work
+
+### Stage 5: string and file primitives
+
+- **L1 — one Character representation, one file effect.**  `string-length`,
+  `string-ref` and `substring` join the language.  A Character is the
+  integer character code the I/O runtime already uses, so `string->list`
+  now answers codes and `list->string` consumes them (previously
+  single-character Strings).  `substring` takes start and end indices,
+  as R6RS does; `read-file` is the whole-file primitive and the
+  prelude's `io-read-file` is the IO action built on it, following
+  `read-line` / `io-read-line`.  Acceptance: the primitive schemes are
+  registered and typecheck, bounds and type errors are tested,
+  `list->string` round trips through `string->list`, the IO action
+  returns the file contents when run, and a missing file reports
+  `read-file:` rather than a host error.
 
 ### Stage 4: front-end substrate
 

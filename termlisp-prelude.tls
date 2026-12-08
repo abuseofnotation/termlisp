@@ -202,6 +202,7 @@
 ;; monad, so `do' with `StateDict' sequences them.
 (define io-world (stdin))
 (define (io-read-line) (lambda (w) (Pair (read-line) w)))
+(define (io-read-file path) (lambda (w) (Pair (read-file path) w)))
 (define (io-print v) (lambda (w) (Pair (print v) w)))
 (define (run-io m) (m io-world))
 

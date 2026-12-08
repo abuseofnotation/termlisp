@@ -93,8 +93,36 @@
 (tl-test-eval tl-prelude-format-list-of-constructors
               "(format \"~a\" (Cons (Succ Zero) Nil))" "[(Succ Zero)]")
 (tl-test-eval tl-prelude-string-join "(string-join (list \"a\" \"b\"))" "ab")
-(tl-test-eval tl-prelude-string-list "(string->list \"ab\")" "(Cons a (Cons b Nil))")
+(tl-test-eval tl-prelude-string-list "(string->list \"ab\")" "(Cons 97 (Cons 98 Nil))")
 (tl-test-eval tl-prelude-list-string "(list->string (string->list \"ab\"))" "ab")
+(tl-test-eval tl-prelude-string-length "(string-length \"abc\")" "3" '(:type-check t))
+(tl-test-eval tl-prelude-string-ref "(string-ref \"abc\" 1)" "98" '(:type-check t))
+(tl-test-eval tl-prelude-substring "(substring \"abcdef\" 1 4)" "bcd" '(:type-check t))
+(tl-test-reject tl-prelude-reject-string-ref-range
+                "(string-ref \"abc\" 3)" "out of range" '(:type-check t))
+(tl-test-reject tl-prelude-reject-substring-bounds
+                "(substring \"abc\" 2 1)" "out of range" '(:type-check t))
+(tl-test-reject tl-prelude-reject-string-ref-index
+                "(string-ref \"abc\" \"1\")" "Cannot apply" '(:type-check t))
+
+;; Reading a file is an effect; the prelude wraps the primitive in an IO
+;; action, and `run-io' plus `car' is how the prelude's own State model
+;; hands the answer back.
+(ert-deftest tl-prelude-io-read-file ()
+  "`io-read-file' reads the whole file when the action is run."
+  (let ((file (make-temp-file "tl-io-read" nil ".txt")))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "line one\nline two"))
+          (should (equal (tl-test--render
+                          (format "(car (run-io (io-read-file %S)))" file)
+                          '(:type-check t))
+                         "line one\nline two")))
+      (delete-file file))))
+
+(tl-test-reject tl-prelude-read-file-missing
+                "(read-file \"/nonexistent/termlisp-read-file\")"
+                "read-file:")
 (tl-test-eval tl-prelude-list-variadic "(list 1 2 3)" "(Cons 1 (Cons 2 (Cons 3 Nil)))")
 (tl-test-eval tl-prelude-list-nullary "(list)" "Nil")
 (tl-test-eval tl-prelude-seq "(seq 1 2)" "2")
