@@ -205,6 +205,35 @@ copied from."
   "Return the (FILE LINE COL) srcpos list of Id node ID, or nil."
   (cdr (assq 'srcpos (cdr id))))
 
+;;; Construction
+;;
+;; The reader splices symes into the tree; a parser builds the same
+;; shape directly.  These three constructors are the whole encoding a
+;; producer needs: a tagged node, an annotation cell, and an Id.
+
+(defun tl-abn-node (tag &rest args)
+  "Return an ABN node whose head is TAG and whose children are ARGS."
+  (cons tag args))
+
+(defun tl-abn-annotate (node key value)
+  "Return NODE with the annotation KEY . VALUE.
+An existing annotation with the same KEY is replaced, so a caller can
+add or overwrite one field without rebuilding the node."
+  (cons (car node)
+        (cons (cons key value)
+              (cl-remove key (cdr node) :key #'car-safe :test #'eq))))
+
+(defun tl-abn-id (name &optional srcpos)
+  "Return a resolved ABN Id node named NAME at SRCPOS.
+SRCPOS, when present, is a (FILE LINE COL) position such as
+`tl-source-position' builds.  The lowerer keys definitions by that
+position, so a producer must give every definition a distinct one."
+  (let ((node (tl-abn-node 'Id (cons 'name name))))
+    (if srcpos
+        (tl-abn-annotate node 'srcpos srcpos)
+      node)))
+
+
 (defun tl-abn--resolve-node (node symes)
   (cond ((not (consp node)) node)
         ((eq (car node) 'Id)

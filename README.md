@@ -1670,6 +1670,31 @@ parser never constructs it (`'a,b'` is an `Enum` matchfix). The ABN
 reader additionally resolves `exporter` and `original` syme refs and can
 read a position through a copied syme.
 
+### Source positions and scanning
+
+The readers and the ABN producer share one representation of a source
+position: the list `(FILE LINE COLUMN)`, with a 1-based line and a
+0-based column.  That is the same list Aldor's ABN writer calls
+`srcpos`, so a position read from the compiler and one produced by a
+scanner compare with `equal`.  `tl-source-position-string`
+(`termlisp-source.el`) renders it as `FILE:LINE:COLUMN`; a nil file
+drops to `LINE:COLUMN`, which is what `termlisp-parse` has always
+reported.  `termlisp-parse-file` now binds the file so its errors carry
+it.
+
+A scanner (`tl-source-from-string`, `tl-source-from-file`) is a
+forward-only cursor over a string.  It keeps the index, line and column
+that a hand-written lexer would otherwise track itself, and exposes only
+grammar-free operations: `tl-source-peek`, `tl-source-advance`,
+`tl-source-match`, `tl-source-skip-while`, `tl-source-skip-chars`,
+`tl-source-slice` and `tl-source-error`.  Character classes stay in the
+lexer that defines them; nothing here knows Aldor or term-lisp syntax.
+
+Producers build ABN nodes with `tl-abn-node`, add annotations with
+`tl-abn-annotate`, and make resolved identifiers with `tl-abn-id`.  These
+produce the same annotation shapes the accessors and `tl-aldor-lower`
+read, so a parser and the ABN reader feed the lowering identically.
+
 ### I/O
 
 I/O is a State action over the world: the state is threaded through a
@@ -1719,6 +1744,7 @@ in ways that look like language bugs and are not.
 termlisp.el             ; entry point, public API, loader
 termlisp-base.el        ; errors, options, environment struct
 termlisp-reader.el      ; S-expression reader
+termlisp-source.el      ; source positions and the scan cursor
 termlisp-machine.el     ; runtime objects (thunks, closures, functions)
 termlisp-pattern.el     ; pattern parsing and matching
 termlisp-builtins.el    ; primitive functions

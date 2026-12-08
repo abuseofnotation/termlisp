@@ -37,6 +37,7 @@
 
 (require 'cl-lib)
 (require 'termlisp-base)
+(require 'termlisp-source)
 
 (defconst termlisp--reader-whitespace
   (concat "\000-\040" (string #xa0))
@@ -51,9 +52,15 @@ range rather than a literal hyphen.")
 The leading `^' makes this the complement set for `skip-chars-forward':
 everything except whitespace and the syntax characters is token material.")
 
+(defvar termlisp--reader-file nil
+  "File name reported by reader errors, or nil for an anonymous string.")
+
 (defun termlisp--reader-position ()
-  "Return the reader's current `LINE:COLUMN'."
-  (format "%d:%d" (line-number-at-pos) (current-column)))
+  "Return the reader's current `LINE:COLUMN', with the file when known."
+  (tl-source-position-string
+   (tl-source-position termlisp--reader-file
+                       (line-number-at-pos)
+                       (current-column))))
 
 (defun termlisp--reader-error (format-string &rest args)
   "Signal `termlisp-parse-error' at the current position.
@@ -769,7 +776,8 @@ when RADIX is given, the radix prefixes."
   "Read all top-level forms from FILE."
   (with-temp-buffer
     (insert-file-contents file)
-    (termlisp-parse (buffer-string))))
+    (let ((termlisp--reader-file file))
+      (termlisp-parse (buffer-string)))))
 
 (defun termlisp-read-complete-p (string)
   "Return non-nil when STRING reads to its end as top-level forms.

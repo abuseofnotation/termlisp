@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1064/1064.
+- `make test` — the full ERT suite, currently 1073/1073.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -92,6 +92,25 @@ The earlier comparison against `cats` was a design reference, not a
 dependency; it has been removed from the build and the user-facing docs.
 
 ## Completed work
+
+### Stage 4: front-end substrate
+
+The parser itself is still `aldor -Fabn`; this stage removes the
+low-level plumbing a source parser would otherwise reimplement, and is
+the prerequisite for replacing that step.
+
+- **S1 — positions, scanners, ABN construction.**  A position is the
+  list `(FILE LINE COLUMN)`, shared with ABN `srcpos`; the reader's
+  messages now include the file when `termlisp-parse-file` supplied
+  one.  A `tl-source` scanner is a forward-only string cursor exposing
+  peek, advance, match, predicate skipping, slicing and positioned
+  errors, with no grammar knowledge.  `tl-abn-node`,
+  `tl-abn-annotate` and `tl-abn-id` build the node and annotation
+  shapes the ABN accessors and the lowerer read.  Acceptance:
+  formatting, line/column tracking
+  across newlines, skipping, slicing, end of input, positioned errors,
+  file-aware reader errors and ABN constructor shapes are tested; the
+  existing readers still report `LINE:COLUMN`.
 
 ### Stage 3: Aldor front end (A1--A6)
 

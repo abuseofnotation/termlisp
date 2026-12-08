@@ -10,6 +10,7 @@
 ;; suite registers itself from here instead of being named on the command
 ;; line.  `LOAD_PATH' already carries `-L test'.
 (require 'test-support)
+(require 'source-test)
 (require 'macro-test)
 (require 'prelude-test)
 (require 'curry-howard-test)

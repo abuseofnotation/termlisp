@@ -15,7 +15,7 @@
 ;; Loading this file loads the whole package.  The modules fall into a few
 ;; groups (required in dependency order):
 ;;
-;;   core        base, reader, machine, pattern, builtins, numeric
+;;   core        base, source, reader, machine, pattern, builtins, numeric
 ;;   types       types, kinds, free-vars, ir-types
 ;;   classes     resolve, elaborate
 ;;   runtime     eval, load
@@ -38,6 +38,7 @@
 ;;; Core language
 
 (require 'termlisp-base)
+(require 'termlisp-source)
 (require 'termlisp-reader)
 (require 'termlisp-machine)
 (require 'termlisp-pattern)
