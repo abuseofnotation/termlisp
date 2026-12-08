@@ -370,33 +370,107 @@ The %p<i> placeholders become bound to the actual arguments."
     (should (equal (funcall 'pick (list 'Cons 1 'Nil)) 'gen-hit))
     (should-error (funcall 'pick 7))))
 
-(ert-deftest tl-emit-rejects-pattern-params-in-overload ()
-  "No pattern parameter ever reaches an emitted `lambda' arglist.
-The single-clause path refused one; the overload path, which builds its
-own `apply (lambda ...)' for every clause, silently did not.
-`tl-emit--var-name' renames only colliding constants, so a pattern
-passed straight through into the arglist, where it reads as valid elisp
-and fails only when the function is called."
-  (should-error (tl-emit-program
-                 '((define (f (Cons x xs)) 1)
-                   (define (f Nil) 2)))
-                :type 'termlisp-emit-error)
-  ;; One patterned clause is enough to reject the whole overload.
-  (should-error (tl-emit-program
-                 '((define (g (Cons x xs)) 1)
-                   (define (g x) 2)))
-                :type 'termlisp-emit-error)
-  ;; Plain parameters still dispatch, at one arity or across several.
-  (dolist (forms '(((define (h x) 1) (define (h y) 2))
-                   ((define (h x) 1) (define (h x y) 2))))
-    (let ((el (tl-emit-program forms)))
-      (should (eq (caar el) 'defun)))))
+(ert-deftest tl-emit-pattern-dispatch ()
+  "Pattern parameters emit a real dispatcher, not an arglist pattern."
+  (let* ((forms '((datatype List (Nil) (Cons a b))
+                  (define (len Nil) 0)
+                  (define (len (Cons x xs)) (+ 1 (len xs)))
+                  (define (zero 0) 1)
+                  (define (zero _) 0)
+                  (define (head (Cons x xs)) x)
+                  (define (head other) other)
+                  (define (pos (guard (Cons x xs) (> x 0))) x)
+                  (define (pos _) 0)
+                  (define (same (Cons x x)) x)
+                  (define (same _) 0)
+                  (define (pair (Cons (Cons a b) rest)) (+ a b))
+                  (define (pair _) 0)))
+         (el (tl-emit-program forms)))
+    (dolist (form el) (eval form t))
+    (let ((cons (lambda (a b) (list 'Cons a b))))
+      (should (equal (funcall 'len 'Nil) 0))
+      (should (equal (funcall 'len (funcall cons 1 'Nil)) 1))
+      (should (equal (funcall 'zero 0) 1))
+      (should (equal (funcall 'zero 5) 0))
+      (should (equal (funcall 'head (funcall cons 7 'Nil)) 7))
+      (should (equal (funcall 'head 'Nil) 'Nil))
+      (should (equal (funcall 'pos (funcall cons 3 'Nil)) 3))
+      (should (equal (funcall 'pos (funcall cons -1 'Nil)) 0))
+      (should (equal (funcall 'same (funcall cons 4 4)) 4))
+      (should (equal (funcall 'same (funcall cons 4 5)) 0))
+      (should (equal (funcall 'pair (funcall cons (funcall cons 2 3) 'Nil))
+                     5))
+      (should (equal (funcall 'pair 9) 0)))
+    ;; A call that matches no clause reports the clause, not a Lisp error.
+    (should-error (funcall 'pair 9 10) :type 'error)))
+
+(ert-deftest tl-emit-pattern-lambda ()
+  "A lambda with pattern parameters becomes a matching closure."
+  (let* ((el (tl-emit-program
+              '((datatype List (Nil) (Cons a b))
+                (define first (lambda ((Cons x xs)) x))
+                (define whole (lambda (x) x)))))
+         (first (nth 0 el)))
+    (eval first t)
+    (eval (nth 1 el) t)
+    (should (equal (funcall 'first (list 'Cons 1 'Nil)) 1))
+    (should-error (funcall 'first 'Nil) :type 'error)))
 
 (ert-deftest tl-emit-applied-parameter ()
   (let ((el (tl-emit-program '((define (twice f x) (f (f x)))))))
     (should (equal el '((defun twice (f x) (funcall f (funcall f x))))))
     (eval (car el) t)
     (should (equal (funcall 'twice (lambda (x) (+ x 1)) 5) 7))))
+
+(ert-deftest tl-emit-prunes-dead-bindings ()
+  "A binding nobody reads and whose initializer is pure disappears."
+  (let ((el (tl-emit-program
+             '((define (f n)
+                 (Let ((dead 1) (live 2))
+                   (+ live n)))))))
+    (should (equal el '((defun f (n) (let* ((live 2)) (+ live n)))))))
+  ;; A binding shadowed before any read is dead even if the shadowed
+  ;; name is read later.
+  (let ((el (tl-emit-program
+             '((define (g n)
+                 (Let ((x nil))
+                   (Let ((x 3) (y nil))
+                     (+ x n))))))))
+    (should (equal el '((defun g (n) (let* ((x 3)) (+ x n))))))))
+
+(ert-deftest tl-emit-prunes-dead-setq ()
+  "A Setq whose target is not read again in the body disappears."
+  (let ((el (tl-emit-program
+             '((define (f n)
+                 (Let ((x 0) (y 1))
+                   (Seq (Setq x 2) (+ y n))))))))
+    (should (equal el '((defun f (n) (let* ((y 1)) (+ y n)))))))
+  ;; A loop body keeps its Setqs: the next iteration reads them.
+  (let ((el (tl-emit-program
+             '((define (g n)
+                 (Let ((x 0))
+                   (While (< x n) (Setq x (+ x 1)))
+                   x))))))
+    (should (string-match-p "(setq x" (format "%S" el)))))
+
+(ert-deftest tl-emit-folds-constant-if ()
+  (should (equal (tl-emit-program '((define (f x) (if True 1 2))))
+                 '((defun f (x) 1))))
+  (should (equal (tl-emit-program '((define (g x) (if False 1 2))))
+                 '((defun g (x) 2))))
+  (should (equal (tl-emit-program '((define (h x) (if t 1 2))))
+                 '((defun h (x) 1)))))
+
+(ert-deftest tl-emit-error-quotes-source-position ()
+  "An emitter error names the definition's Aldor position."
+  (let ((pos (make-hash-table :test #'eq)))
+    (puthash 'f '("a.as" 1 2) pos)
+    (let* ((err (should-error
+                 (tl-emit-program '((define (f x) (lambda (y) 1 2))) pos)
+                 :type 'termlisp-emit-error))
+           (msg (error-message-string err)))
+      (should (string-match-p "a\\.as:1:2" msg)))))
+
 
 (ert-deftest tl-emit-default-constructors ()
   (should (equal (tl-emit-program
@@ -615,6 +689,134 @@ builtin operator mapping."
     ;; 3*100+4 from the program's own cons.
     (should (equal main-val 352))))
 
+;;; End to end: domains, categories and extend
+
+(ert-deftest tl-aldor-e2e-domains-do-not-collide ()
+  "Two domains exporting `double' keep separate instances."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "dom2"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "A: with { double: Integer -> Integer } ==\n"
+                  "  add { double(x: Integer): Integer == x + x }\n"
+                  "B: with { double: Integer -> Integer } ==\n"
+                  "  add { double(x: Integer): Integer == x * x }\n"
+                  "\n"
+                  "domF(n: Integer): Integer == { import from A; double n }\n"
+                  "domG(n: Integer): Integer == { import from B; double n }\n"))))
+    (should (string-match-p "double\\$a" source))
+    (should (string-match-p "double\\$b" source))
+    (should (equal (funcall 'domF 5) 10))
+    (should (equal (funcall 'domG 5) 25))))
+
+(ert-deftest tl-aldor-e2e-parameterized-domain-monomorphized ()
+  "A parameterized domain is instantiated once per argument domain."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "param2"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "define CatX: Category == with {\n"
+                  "  val: % -> Integer;\n"
+                  "  mk: Integer -> %\n"
+                  "}\n"
+                  "A: CatX == add {\n"
+                  "  Rep ==> Integer;\n"
+                  "  val(x: %): Integer == x pretend Integer;\n"
+                  "  mk(n: Integer): % == n pretend %\n"
+                  "}\n"
+                  "B: CatX == add {\n"
+                  "  Rep ==> Integer;\n"
+                  "  val(x: %): Integer == (2 * (x pretend Integer)) pretend Integer;\n"
+                  "  mk(n: Integer): % == n pretend %\n"
+                  "}\n"
+                  "Wrap(T: CatX): with { twice: Integer -> Integer } == add {\n"
+                  "  twice(n: Integer): Integer == { import from T; val (mk n) + val (mk n) }\n"
+                  "}\n"
+                  "\n"
+                  "paramF(n: Integer): Integer == { import from Wrap(A); twice n }\n"
+                  "paramG(n: Integer): Integer == { import from Wrap(B); twice n }\n"))))
+    (should (string-match-p "twice\\$Wrap\\$a" source))
+    (should (string-match-p "twice\\$Wrap\\$b" source))
+    (should (equal (funcall 'paramF 3) 6))
+    (should (equal (funcall 'paramG 3) 12))))
+
+(ert-deftest tl-aldor-e2e-category-default ()
+  "A category `default' body fills an operation the domain omits."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "catdef"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "define MyCat: Category == with {\n"
+                  "  foo: % -> Integer;\n"
+                  "  bar: % -> Integer;\n"
+                  "  default { bar(x: %): Integer == foo x + 1 }\n"
+                  "}\n"
+                  "D: MyCat == add { Rep ==> Integer; foo(x: %): Integer == 1 }\n"
+                  "\n"
+                  "catF(n: Integer): Integer == { import from D; bar(n pretend D) }\n"))))
+    (should (string-match-p "bar\\$d" source))
+    (should (equal (funcall 'catF 5) 2))))
+
+(ert-deftest tl-aldor-e2e-extend-merges-operations ()
+  "`extend D' contributes callable operations to D."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "extuser"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "D: with { foo: Integer -> Integer } == add { foo(x: Integer): Integer == x + 1 }\n"
+                  "extend D: with { bar: Integer -> Integer } == add { bar(x: Integer): Integer == foo x + 1 }\n"
+                  "import from D;\n"
+                  "\n"
+                  "extF(n: Integer): Integer == bar n;\n"))))
+    (should (string-match-p "bar\\$d" source))
+    (should (equal (funcall 'extF 4) 6))))
+
+(ert-deftest tl-aldor-e2e-has-decided-statically ()
+  "`D has C' is decided from the category chain, true and false."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "hass"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "define C1: Category == with { foo: % -> Integer }\n"
+                  "define C2: Category == with { bar: % -> Integer }\n"
+                  "D: C1 == add { Rep ==> Integer; foo(x: %): Integer == 1 }\n"
+                  "\n"
+                  "hasC1(n: Integer): Integer == { if D has C1 then n else 0 }\n"
+                  "hasC2(n: Integer): Integer == { if D has C2 then n else 0 }\n"))))
+    (should (equal (funcall 'hasC1 7) 7))
+    (should (equal (funcall 'hasC2 7) 0))))
+
+(ert-deftest tl-aldor-e2e-qualified-call ()
+  "A `(op arg)$Domain' call reaches that domain's instance."
+  (skip-unless (tl-aldor-available-p))
+  (let ((source
+         (tl-test--compile-load
+          "qual"
+          (concat "#include \"fricas\"\n"
+                  "import from Integer, Boolean;\n"
+                  "\n"
+                  "D: with { foo: Integer -> Integer } ==\n"
+                  "  add { foo(x: Integer): Integer == x + 1 }\n"
+                  "\n"
+                  "qualF(n: Integer): Integer == (foo n)$D;\n"))))
+    (should (string-match-p "foo\\$d" source))
+    (should (equal (funcall 'qualF 4) 5))))
+
 ;;; Loops
 
 (ert-deftest tl-emit-loop-forms ()
@@ -701,6 +903,124 @@ builtin operator mapping."
     (should-error (tl-aldor-lower (tl-abn-resolve triple))
                   :type 'termlisp-aldor-error)))
 
+;;; Independent IR verification
+
+(defun tl-test--verify-error (forms positions)
+  "Return the message of the verify error FORMS raises."
+  (condition-case err
+      (progn (tl-verify-program forms positions)
+             nil)
+    (termlisp-verify-error (error-message-string err))))
+
+(ert-deftest tl-verify-undefined-call ()
+  "An undefined callee is reported with its definition's position."
+  (let* ((pos (make-hash-table :test #'eq))
+         (forms '((define (f x) (nope x))))
+         (msg (progn (puthash 'f '("a.as" 3 7) pos)
+                     (tl-test--verify-error forms pos))))
+    (should msg)
+    (should (string-match-p "a\\.as:3:7" msg))
+    (should (string-match-p "undefined function nope" msg))))
+
+(ert-deftest tl-verify-arity-mismatch ()
+  (let* ((pos (make-hash-table :test #'eq))
+         (forms '((define (f x y) x)
+                  (define (g z) (f z))))
+         (msg (progn (puthash 'g '("a.as" 9 1) pos)
+                     (tl-test--verify-error forms pos))))
+    (should msg)
+    (should (string-match-p "a\\.as:9:1" msg))
+    (should (string-match-p "wrong number of arguments to f" msg))))
+
+(ert-deftest tl-verify-setq-unbound ()
+  (let* ((pos (make-hash-table :test #'eq))
+         (forms '((define (f x) (Seq (Setq y 1) y))))
+         (msg (progn (puthash 'f '("a.as" 2 2) pos)
+                     (tl-test--verify-error forms pos))))
+    (should msg)
+    (should (string-match-p "Setq of unbound variable y" msg))))
+
+(ert-deftest tl-verify-constructor-arity ()
+  (let* ((pos (make-hash-table :test #'eq))
+         (forms '((datatype Pair (Mk a b))
+                  (define (f x) (Mk x))))
+         (msg (progn (puthash 'f '("a.as" 5 4) pos)
+                     (tl-test--verify-error forms pos))))
+    (should msg)
+    (should (string-match-p "constructor Mk expects 2 fields, got 1" msg))))
+
+(ert-deftest tl-verify-break-outside-loop ()
+  (let* ((pos (make-hash-table :test #'eq))
+         (forms '((define (f x) (Break))))
+         (msg (progn (puthash 'f '("a.as" 4 3) pos)
+                     (tl-test--verify-error forms pos))))
+    (should msg)
+    (should (string-match-p "Break outside a loop" msg))
+    (should (string-match-p "a\\.as:4:3" msg))))
+
+(ert-deftest tl-verify-accepts-valid-ir ()
+  "A recursive loop with a local call verifies unchanged."
+  (let* ((forms
+          '((datatype List (Nil) (Cons a b))
+            (define (len xs)
+              (if (eq xs 'Nil) 0 (+ 1 (len (rest xs)))))
+            (define (sum n)
+              (Let ((i 0) (acc 0))
+                (While (< i n)
+                  (Setq acc (+ acc i))
+                  (Setq i (+ i 1))
+                  (if (eq i n) (Break) nil))
+                acc))
+            (define (call f x) (f x))
+            (define (main n) (sum n))))
+         (pos (make-hash-table :test #'eq)))
+    (dolist (name '(len sum call main))
+      (puthash name '("a.as" 1 1) pos))
+    (should (eq (tl-verify-program forms pos) forms))))
+
+;;; Remaining ABN nodes
+
+(defun tl-test--lower-tree (tree)
+  "Lower a bare ABN TREE with empty syme and sefo tables."
+  (tl-aldor-lower (tl-abn-resolve (list tree (vector) (vector)))))
+
+(ert-deftest tl-aldor-lower-transparent-nodes ()
+  "Wrappers lower to their child's value."
+  (dolist (tree '((|Paren| (|LitInteger| "7"))
+                  (|Do| (|LitInteger| "7"))
+                  (|Documented| (|LitInteger| "7") (|LitString| "doc"))
+                  (|Hide| (|LitInteger| "7"))
+                  (|Fix| (|LitInteger| "7"))
+                  (|Builtin| (|LitInteger| "7"))
+                  (|Default| (|LitInteger| "7"))
+                  (|Free| (|LitInteger| "7"))
+                  (|Fluid| (|LitInteger| "7"))
+                  (|DDefine| (|LitInteger| "7"))))
+    (should (equal (tl-test--lower-tree tree) '(7)))))
+
+(ert-deftest tl-aldor-lower-unit-and-macro-defines ()
+  (should (equal (tl-test--lower-tree '(|Unit|)) '(nil)))
+  (should (equal (tl-test--lower-tree '(|MDefine| (|LitInteger| "1")
+                                                 (|LitInteger| "2")))
+                 '(nil))))
+
+(ert-deftest tl-aldor-lower-refuses-unknown-node-by-name ()
+  "An unrepresentable node is refused by name with its position."
+  (let* ((tree '(|Select| (|srcpos| "a.as" 2 3)
+                          (|LitInteger| "1")))
+         (err (should-error (tl-test--lower-tree tree)
+                            :type 'termlisp-aldor-error))
+         (msg (error-message-string err)))
+    (should (string-match-p "Select" msg))
+    (should (string-match-p "a\\.as:2:3" msg))))
+
+(ert-deftest tl-aldor-lower-refuses-nothing-and-never ()
+  (dolist (tree '((|Nothing|) (|Never|)))
+    (let* ((err (should-error (tl-test--lower-tree tree)
+                              :type 'termlisp-aldor-error))
+           (msg (error-message-string err)))
+      (should (string-match-p (format "%s" (car tree)) msg)))))
+
 (ert-deftest tl-aldor-e2e-loop ()
   "Segment and list iterators, while, repeat, break, mutation."
   (skip-unless (tl-aldor-available-p))
@@ -751,7 +1071,13 @@ builtin operator mapping."
                     "  };\n"
                     "  c\n"
                     "};\n"))
-          (tl-aldor-compile-file as-file :output el-file :byte-compile t)
+          (let ((source (tl-aldor-compile-file as-file :output el-file)))
+            ;; A6: every top-level form carries its source position,
+            ;; and the pruned loops leave no unused lexical bindings.
+            (should (string-match-p ";;; [^:\n]+:[0-9]+:[0-9]+" source))
+            (should-not (string-match-p "(s nil)" source))
+            (let ((byte-compile-error-on-warn t))
+              (byte-compile-file el-file)))
           (should (file-exists-p (concat el-file "c")))
           (load (concat el-file "c") nil t)
           (should (equal (funcall 'sumSeg 10) 55))

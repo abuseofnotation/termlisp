@@ -34,6 +34,7 @@
 
 (require 'cl-lib)
 (require 'termlisp-base)
+(require 'termlisp-pattern)
 
 (define-error 'termlisp-emit-error "Emit error" 'termlisp-error)
 
@@ -71,9 +72,32 @@ Aldor allows identifiers such as `t', which Emacs Lisp will not let
   (or (gethash head (tl-emit-ctx-constructors ctx))
       (alist-get head tl-emit--default-ctors)))
 
-(defun tl-emit-program (forms)
-  "Emit termlisp top-level FORMS as a list of Emacs Lisp forms."
+(defvar tl-emit--positions nil
+  "Optional table from a top-level name to an Aldor (FILE LINE COL).
+`tl-aldor-source' binds it so an emitter error quotes the source
+position of the definition being emitted.")
+
+(defun tl-emit--position (name)
+  "Return the source position recorded for NAME, or nil."
+  (when tl-emit--positions
+    (if (hash-table-p tl-emit--positions)
+        (gethash name tl-emit--positions)
+      (cdr (assoc name tl-emit--positions)))))
+
+(defun tl-emit--locate (message name)
+  "Prefix MESSAGE with NAME's source position when one is recorded."
+  (let ((pos (tl-emit--position name)))
+    (if pos
+        (format "%s:%s:%s: %s" (nth 0 pos) (nth 1 pos) (nth 2 pos) message)
+      message)))
+
+(defun tl-emit-program (forms &optional positions)
+  "Emit termlisp top-level FORMS as a list of Emacs Lisp forms.
+POSITIONS optionally maps a top-level name to a source position that
+emitter errors quote."
+  (setq forms (mapcar #'tl-emit--prune-form forms))
   (let ((ctx (tl-emit-ctx--make))
+        (tl-emit--positions positions)
         (seen (make-hash-table :test #'eq))
         out)
     (tl-emit--collect forms ctx)
@@ -84,9 +108,18 @@ Aldor allows identifiers such as `t', which Emacs Lisp will not let
              (let ((name (tl-emit--define-name (nth 1 form))))
                (unless (gethash name seen)
                  (puthash name t seen)
-                 (let ((emitted (tl-emit--define name
-                                                 (tl-emit--clauses name forms)
-                                                 ctx)))
+                 (let ((emitted
+                        (condition-case err
+                            (tl-emit--define name
+                                             (tl-emit--clauses name forms)
+                                             ctx)
+                          (termlisp-emit-error
+                           (signal 'termlisp-emit-error
+                                   (list (tl-emit--locate
+                                          (if (stringp (cadr err))
+                                              (cadr err)
+                                            (format "%S" (cdr err)))
+                                          name)))))))
                    (when emitted
                      (push emitted out))))))
             (t
@@ -125,6 +158,162 @@ Aldor allows identifiers such as `t', which Emacs Lisp will not let
 (defun tl-emit--lambda-p (form)
   (and (consp form) (eq (car form) 'lambda)))
 
+;;; Liveness and constant folding
+;;
+;; The loop lowering introduces real variables for every local it may
+;; mutate, and a `Let' layer for the entry values.  Some of those
+;; bindings are then shadowed by a later binding of the same name, or
+;; never read at all; the byte compiler reports them as unused.  The
+;; pass below removes a binding when its name is not free in the rest
+;; of the `Let' and its initializer has no effect, and removes a
+;; `Setq' whose target is not read again in the same body (unless that
+;; body is a loop body, where the next iteration or the loop condition
+;; may read it).  It also folds `if' with a constant test.
+
+(defun tl-emit--pattern-names (pat)
+  "Return the variables bound by pattern PAT."
+  (cond
+   ((null pat) nil)
+   ((symbolp pat) (list pat))
+   ((consp pat)
+    (if (memq (car pat) '(:literal :code :dot))
+        nil
+      (mapcan #'tl-emit--pattern-names (cdr pat))))
+   (t nil)))
+
+(defun tl-emit--free-vars (expr)
+  "Return the variables EXPR reads, as a list."
+  (cond
+   ((symbolp expr) (list expr))
+   ((atom expr) nil)
+   ((eq (car expr) 'quote) nil)
+   ((eq (car expr) 'lambda)
+    (let ((bound (mapcan #'tl-emit--pattern-names (nth 1 expr))))
+      (delete-dups
+       (delq nil
+             (mapcar (lambda (v) (unless (memq v bound) v))
+                     (mapcan #'tl-emit--free-vars (cddr expr)))))))
+   ((eq (car expr) 'Let)
+    (let ((acc nil) (bound nil))
+      (dolist (b (nth 1 expr))
+        (setq acc (append (cl-set-difference
+                           (tl-emit--free-vars (nth 1 b))
+                           bound)
+                          acc)
+              bound (cons (car b) bound)))
+      (delete-dups
+       (append acc
+               (cl-set-difference
+                (mapcan #'tl-emit--free-vars (cddr expr))
+                bound)))))
+   ((eq (car expr) 'Setq)
+    (tl-emit--free-vars (nth 2 expr)))
+   ((eq (car expr) 'Catch)
+    (tl-emit--free-vars (nth 2 expr)))
+   ((eq (car expr) 'Throw)
+    (tl-emit--free-vars (nth 2 expr)))
+   ((memq (car expr) '(Break Iterate)) nil)
+   (t
+    ;; Include a symbol head: a `Let'-bound function value is called
+    ;; through it, and over-approximating only keeps a binding alive.
+    (delete-dups
+     (append (if (symbolp (car expr)) (list (car expr)) nil)
+             (mapcan #'tl-emit--free-vars (cdr expr)))))))
+
+(defun tl-emit--pure-p (expr)
+  "Return non-nil when evaluating EXPR has no effect."
+  (cond
+   ((atom expr) t)
+   ((eq (car expr) 'quote) t)
+   ((eq (car expr) 'if)
+    (and (tl-emit--pure-p (nth 1 expr))
+         (tl-emit--pure-p (nth 2 expr))
+         (tl-emit--pure-p (nth 3 expr))))
+   ((memq (car expr)
+          '(+ - * / < <= > >= eq neq not and or
+            zerop even? odd? quo mod truncate expt
+            first rest empty? ListFirst ListRest ListEmpty
+            zero? Field UnionCase ArrayRef Record Union Cons))
+    (cl-every #'tl-emit--pure-p (cdr expr)))
+   (t nil)))
+
+(defun tl-emit--prune-body (forms loop-p)
+  "Prune the statement list FORMS.
+When LOOP-P is nil, drop a `Setq' whose target is not read later."
+  (let ((live nil) (out nil))
+    (dolist (form (reverse (mapcar (lambda (f)
+                                     (tl-emit--prune-form f loop-p))
+                                   forms)))
+      (if (and (null loop-p)
+               (consp form) (eq (car form) 'Setq)
+               (symbolp (nth 1 form))
+               (not (memq (nth 1 form) live))
+               (tl-emit--pure-p (nth 2 form)))
+          nil
+        (push form out)
+        (setq live (delete-dups
+                    (append (tl-emit--free-vars form) live)))))
+    out))
+
+(defun tl-emit--prune-let (form loop-p)
+  "Remove dead bindings from the Let FORM.
+LOOP-P says whether the form sits in a loop body."
+  (let* ((binds (mapcar (lambda (b)
+                          (list (car b) (tl-emit--prune-form (nth 1 b) loop-p)))
+                        (nth 1 form)))
+         (body (tl-emit--prune-body (cddr form) loop-p))
+         (live (delete-dups (mapcan #'tl-emit--free-vars body)))
+         (kept nil))
+    (dolist (b (reverse binds))
+      (if (and (not (memq (car b) live))
+               (tl-emit--pure-p (nth 1 b)))
+          nil
+        (push b kept)
+        (setq live (delete-dups
+                    (append (tl-emit--free-vars (nth 1 b))
+                            (delq (car b) live))))))
+    (cond ((null kept)
+           (if (null (cdr body)) (car body) (cons 'progn body)))
+          (t `(Let ,kept ,@body)))))
+
+(defun tl-emit--prune-form (form &optional loop-p)
+  "Return FORM with dead bindings and constant branches removed.
+LOOP-P says whether the form sits in a loop body."
+  (if (atom form)
+      form
+    (pcase (car form)
+      ('quote form)
+      ('define
+       (let ((target (nth 1 form)))
+         `(define ,target ,(tl-emit--prune-form (nth 2 form) nil))))
+      ('Let (tl-emit--prune-let form loop-p))
+      ('Seq
+       (let ((body (tl-emit--prune-body (cdr form) loop-p)))
+         (cond ((null body) nil)
+               ((null (cdr body)) (car body))
+               (t (cons 'Seq body)))))
+      ('While
+       `(While ,(tl-emit--prune-form (nth 1 form) loop-p)
+          ,@(tl-emit--prune-body (cddr form) t)))
+      ('lambda
+       `(lambda ,(nth 1 form)
+          ,@(mapcar (lambda (e) (tl-emit--prune-form e 'lambda))
+                    (cddr form))))
+      ('Catch
+       `(Catch ,(nth 1 form) ,(tl-emit--prune-form (nth 2 form) 'lambda)))
+      ('if
+       (let ((test (tl-emit--prune-form (nth 1 form) loop-p))
+             (then (tl-emit--prune-form (nth 2 form) loop-p))
+             (else (tl-emit--prune-form (nth 3 form) loop-p)))
+         (cond ((memq test '(t True)) then)
+               ((memq test '(nil False)) else)
+               (t `(if ,test ,then ,else)))))
+      (_
+       (cons (car form)
+             (mapcar (lambda (e) (tl-emit--prune-form e loop-p))
+                     (cdr form)))))))
+
+
 (defun tl-emit--guard-test (body)
   "Return BODY's %guard dispatch test, or t when unguarded."
   (if (eq (car-safe body) '%guard) (nth 1 body) t))
@@ -133,27 +322,151 @@ Aldor allows identifiers such as `t', which Emacs Lisp will not let
   "Return BODY without its %guard marker, if any."
   (if (eq (car-safe body) '%guard) (nth 2 body) body))
 
-(defun tl-emit--check-params (name params)
-  "Signal a `termlisp-emit-error' unless PARAMS of NAME are plain symbols.
-A pattern parameter has no Emacs Lisp equivalent, and the failure it
-causes is quiet: `tl-emit--var-name' renames only the identifiers that
-collide with an Emacs Lisp constant and passes everything else
-through, so a pattern would be emitted straight into a `lambda'
-arglist.  That reads as valid elisp and is only rejected at call time."
-  (unless (cl-every #'symbolp params)
+(defun tl-emit--pattern-compile (pat value ctx seen binds)
+  "Compile surface pattern PAT against VALUE.
+Return (TEST . BINDS), where TEST is a safe elisp test expression --
+it never extracts a field before checking the shape -- and BINDS is
+the accumulated alist of (NAME . EXPR) body bindings.  SEEN maps a
+pattern variable already bound to the extraction expression that bound
+it, so a repeated variable tests equality with the first occurrence.
+CTX supplies constructor arities and the names visible to literal and
+guard expressions."
+  (cond
+   ((eq pat '_) (cons t binds))
+   ((numberp pat) (cons `(equal ,value ,pat) binds))
+   ((stringp pat) (cons `(equal ,value ,pat) binds))
+   ((eq pat 'True) (cons `(eq ,value t) binds))
+   ((eq pat 'False) (cons `(eq ,value nil) binds))
+   ((symbolp pat)
+    (let ((first (gethash pat seen)))
+      (cond
+       (first (cons `(equal ,first ,value) binds))
+       ((tl-emit--ctor-arity pat ctx)
+        (cons `(eq ,value ',(tl-emit--var-name pat)) binds))
+       (t
+        (puthash pat value seen)
+        (cons t (cons (cons pat value) binds))))))
+   ((and (consp pat) (eq (car pat) :literal))
+    (cons `(equal ,value ,(tl-emit--expr (cadr pat) ctx)) binds))
+   ((and (consp pat) (eq (car pat) :dot))
+    (cons `(equal ,value ,(tl-emit--expr (cadr pat) ctx)) binds))
+   ((and (consp pat) (eq (car pat) :lambda))
+    (let* ((name (cadr pat))
+           (first (gethash name seen)))
+      (if first
+          (cons `(equal ,first ,value) binds)
+        (puthash name value seen)
+        (cons t (cons (cons name value) binds)))))
+   ((and (consp pat) (eq (car pat) 'guard))
+    (let* ((r (tl-emit--pattern-compile (nth 1 pat) value ctx seen binds))
+           (binds1 (cdr r))
+           (gctx (tl-emit--ctx-extend
+                  ctx (mapcar (lambda (b) (tl-emit--var-name (car b)))
+                              binds1))))
+      (cons `(and ,(car r)
+                  (let* ,(mapcar (lambda (b)
+                                   (list (tl-emit--var-name (car b))
+                                         (cdr b)))
+                                 binds1)
+                    ,(tl-emit--expr (nth 2 pat) gctx)))
+            binds1)))
+   ((and (consp pat) (eq (car pat) 'and))
+    (let ((test t) (binds1 binds))
+      (dolist (p (cdr pat))
+        (let ((r (tl-emit--pattern-compile p value ctx seen binds1)))
+          (setq test (if (eq test t) (car r) `(and ,test ,(car r)))
+                binds1 (cdr r))))
+      (cons test binds1)))
+   ((and (consp pat) (memq (car pat) '(or :rest)))
     (signal 'termlisp-emit-error
-            (list (format "Pattern parameters not yet supported in %s"
-                          name)))))
+            (list (format "Pattern form not yet supported: %S" pat))))
+   ((consp pat)
+    (let* ((head (car pat))
+           (subs (cdr pat))
+           (arity (tl-emit--ctor-arity head ctx)))
+      (unless arity
+        (signal 'termlisp-emit-error
+                (list (format "Unknown constructor in pattern: %S" head))))
+      (if (null subs)
+          (cons `(eq ,value ',(tl-emit--var-name head)) binds)
+        (let ((test `(and (consp ,value)
+                          (eq (car ,value) ',(tl-emit--var-name head))))
+              (binds1 binds)
+              (i 0))
+          (dolist (sub subs)
+            (let ((r (tl-emit--pattern-compile
+                      sub `(nth ,(1+ i) ,value) ctx seen binds1)))
+              (setq test `(and ,test ,(car r))
+                    binds1 (cdr r)
+                    i (1+ i))))
+          (cons test binds1)))))
+   (t (signal 'termlisp-emit-error
+              (list (format "Bad pattern: %S" pat))))))
+
+(defun tl-emit--pattern-params (clause)
+  "Return CLAUSE's parameters normalized, without a rest parameter."
+  (let ((params (tl-params-normalize (cdr (nth 1 clause)))))
+    (when (cl-some (lambda (p) (and (consp p) (eq (car p) :rest))) params)
+      (signal 'termlisp-emit-error
+              (list (format "Rest parameters not yet supported in %s"
+                            (tl-emit--define-name (nth 1 clause))))))
+    params))
+
+(defun tl-emit--pattern-branch (clause vars ctx)
+  "Return (TEST . FORM) for CLAUSE over VARS.
+TEST decides the clause, binding nothing outside itself; FORM is the
+clause body with its pattern variables bound.  CTX supplies the
+emitter state."
+  (let* ((params (tl-emit--pattern-params clause))
+         (seen (make-hash-table :test #'eq))
+         (test t)
+         (binds nil)
+         (i 0))
+    (dolist (p params)
+      (let ((r (tl-emit--pattern-compile p (nth i vars) ctx seen binds)))
+        (setq test (if (eq test t) (car r) `(and ,test ,(car r)))
+              binds (cdr r)))
+      (setq i (1+ i)))
+    (let* ((names (mapcar (lambda (b) (tl-emit--var-name (car b))) binds))
+           (bctx (tl-emit--ctx-extend ctx names))
+           (guard (tl-emit--guard-test (nth 2 clause)))
+           (body (tl-emit--expr (tl-emit--strip-guard (nth 2 clause)) bctx))
+           (form (if binds
+                     `(let* ,(mapcar (lambda (b)
+                                       (list (tl-emit--var-name (car b))
+                                             (cdr b)))
+                                     binds)
+                        ,body)
+                   body)))
+      (when (not (eq guard t))
+        (setq test (if (eq test t) guard `(and ,test ,guard))))
+      (cons test form))))
+
+(defun tl-emit--pattern-dispatch (name clauses ctx)
+  "Emit a nested-if dispatcher for same-arity CLAUSES of NAME.
+Each clause is tried in source order; a non-matching call reports
+`No applicable clause'."
+  (let* ((vars (cl-loop for i below (length (tl-emit--pattern-params
+                                            (car clauses)))
+                        collect (intern (format "%%p%d" i))))
+         (chain `(error "No applicable clause for %s" ',name)))
+    (dolist (clause (reverse clauses))
+      (let ((branch (tl-emit--pattern-branch clause vars ctx)))
+        (setq chain `(if ,(car branch) ,(cdr branch) ,chain))))
+    `(let* ,(cl-loop for v in vars for i from 0
+                     collect (list v `(nth ,i tl-args)))
+       ,chain)))
 
 (defun tl-emit--define (name clauses ctx)
   (pcase clauses
     (`((define (,name . ,params) ,body))
-     (tl-emit--check-params name params)
-     (let ((rparams (mapcar #'tl-emit--var-name params)))
-       (tl-emit--tco-defun
-        `(defun ,name ,rparams
-           ,(tl-emit--expr (tl-emit--strip-guard body)
-                           (tl-emit--ctx-extend ctx rparams))))))
+     (if (cl-every #'symbolp params)
+         (let ((rparams (mapcar #'tl-emit--var-name params)))
+           (tl-emit--tco-defun
+            `(defun ,name ,rparams
+               ,(tl-emit--expr (tl-emit--strip-guard body)
+                               (tl-emit--ctx-extend ctx rparams)))))
+       (tl-emit--multi-define name clauses ctx)))
     (`((define ,name ,body))
      (let ((value (tl-emit--expr (tl-emit--strip-guard body) ctx)))
        (if (tl-emit--lambda-p value)
@@ -161,7 +474,7 @@ arglist.  That reads as valid elisp and is only rejected at call time."
             `(defun ,name ,(nth 1 value) ,(nth 2 value)))
          `(defconst ,name ,value))))
     ;; Overloaded definitions: dispatch on argument count, and on
-    ;; the lowering's type guards when two clauses share an arity.
+    ;; the lowering's type guards or the clause patterns.
     ((pred (lambda (cs)
              (and (> (length cs) 1)
                   (cl-every (lambda (c)
@@ -174,15 +487,14 @@ arglist.  That reads as valid elisp and is only rejected at call time."
                              name))))))
 
 (defun tl-emit--multi-define (name clauses ctx)
-  "Emit an arity-dispatching defun for overloaded CLAUSES.
-Clauses may carry a %guard marker from the lowering; clauses sharing
-an arity dispatch on those runtime type tests, in source order."
-  (dolist (clause clauses)
-    (tl-emit--check-params name (cdr (nth 1 clause))))
+  "Emit an arity-dispatching defun for CLAUSES under NAME.
+Clauses may carry patterns and a %guard marker from the lowering;
+clauses sharing an arity dispatch on their patterns and guards, in
+source order."
   (let ((by-arity (make-hash-table))
         (order nil))
     (dolist (clause clauses)
-      (let ((arity (length (cdr (nth 1 clause)))))
+      (let ((arity (length (tl-emit--pattern-params clause))))
         (push clause (gethash arity by-arity))
         (unless (memq arity order)
           (push arity order))))
@@ -190,41 +502,13 @@ an arity dispatch on those runtime type tests, in source order."
            (mapcar
             (lambda (arity)
               `(,arity
-                ,(tl-emit--arity-dispatch
+                ,(tl-emit--pattern-dispatch
                   name (nreverse (gethash arity by-arity)) ctx)))
             (nreverse order))))
       `(defun ,name (&rest tl-args)
          (pcase (length tl-args)
            ,@pcases
-           (_ (error "Wrong number of arguments to %s" ',name)))))))
-
-(defun tl-emit--arity-dispatch (name clauses ctx)
-  "Emit the call form for CLAUSES of one arity under NAME.
-A single clause applies directly.  Several clauses become a `cond'
-over their %guard tests; an unguarded clause's test is t, so source
-order still decides, and a %p<i> placeholder stands for argument i."
-  (if (null (cdr clauses))
-      (let* ((clause (car clauses))
-             (params (mapcar #'tl-emit--var-name (cdr (nth 1 clause))))
-             (body (tl-emit--expr
-                    (tl-emit--strip-guard (nth 2 clause))
-                    (tl-emit--ctx-extend ctx params))))
-        `(apply (lambda ,params ,body) tl-args))
-    (let ((arity (length (cdr (nth 1 (car clauses))))))
-      `(let ,(cl-loop
-              for i below arity
-              collect `(,(intern (format "%%p%d" i)) (nth ,i tl-args)))
-         (cond ,@(mapcar
-                  (lambda (clause)
-                     (let* ((params (mapcar #'tl-emit--var-name
-                                            (cdr (nth 1 clause))))
-                            (test (tl-emit--guard-test (nth 2 clause)))
-                           (body (tl-emit--expr
-                                  (tl-emit--strip-guard (nth 2 clause))
-                                  (tl-emit--ctx-extend ctx params))))
-                      `(,test (apply (lambda ,params ,body) tl-args))))
-                  clauses)
-               (t (error "No applicable overload of %s" ',name)))))))
+           (_ (error "No applicable clause for %s" ',name)))))))
 
 ;;; Tail self-call optimization
 ;;
@@ -323,17 +607,19 @@ PARAMS is the parameter list; BODY is the rewritten body."
         ((eq (car expr) 'lambda)
          (let ((params (nth 1 expr))
                (body (cddr expr)))
-           (unless (cl-every #'symbolp params)
-             (signal 'termlisp-emit-error
-                     (list (format "Pattern parameters not yet supported: %S"
-                                   params))))
            (unless (= (length body) 1)
              (signal 'termlisp-emit-error
                      (list "Lambda with multiple body expressions")))
-            (let ((rparams (mapcar #'tl-emit--var-name params)))
-              `(lambda ,rparams
-                 ,(tl-emit--expr (car body)
-                                 (tl-emit--ctx-extend ctx rparams))))))
+           (if (cl-every #'symbolp params)
+               (let ((rparams (mapcar #'tl-emit--var-name params)))
+                 `(lambda ,rparams
+                    ,(tl-emit--expr (car body)
+                                    (tl-emit--ctx-extend ctx rparams))))
+             (let* ((synthetic (list 'define (cons '%lambda params)
+                                     (car body)))
+                    (emitted (tl-emit--multi-define
+                              '%lambda (list synthetic) ctx)))
+               `(lambda (&rest tl-args) ,(nth 3 emitted))))))
         ;; Statement forms emitted by the Aldor loop lowering.  `Let'
         ;; uses let* so a loop variable can seed a direction flag in a
         ;; later binding of the same form.

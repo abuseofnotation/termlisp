@@ -75,6 +75,7 @@
 
 (require 'termlisp-abn)
 (require 'termlisp-emit)
+(require 'termlisp-verify)
 (require 'termlisp-aldor)
 (require 'termlisp-io)
 

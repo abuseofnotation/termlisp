@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1036/1036.
+- `make test` — the full ERT suite, currently 1057/1057.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -92,6 +92,58 @@ The earlier comparison against `cats` was a design reference, not a
 dependency; it has been removed from the build and the user-facing docs.
 
 ## Completed work
+
+### Stage 3: Aldor front end (A1--A6)
+
+The Aldor parser is reused as-is (`aldor -Fabn`); these items covered the
+ABN-to-elisp half of the pipeline.  All six are implemented: their
+acceptance tests pass and `make compile` stays at 0 warnings.
+
+- **A1 — domain and category runtime semantics.**  A domain body is
+  compiled per instantiation instead of being flattened into one global
+  namespace: operations are renamed per instance, a call is resolved
+  through the exporter recorded on its syme, category defaults fill
+  operations a domain does not define, `import from` and qualified
+  `D.op` calls reach the same instance, `D has C` is decided at compile
+  time, and parameterized domains are monomorphized.  Acceptance: two
+  domains exporting the same operation names do not collide; a
+  parameterized domain instantiated at two domains calls each domain's
+  own operation; a category `default` body runs; `D has C` is true and
+  `D has E` is false for unrelated `E`.
+- **A2 — `extend` merges operations.**  `extend D: ... == add { ... }`
+  contributes its definitions to `D`'s operation table (and to every
+  instantiation of a parameterized `D`).  Acceptance: the extension's
+  operations are emitted and callable; no silently dropped definition.
+- **A3 — emitter pattern dispatch.**  Multi-clause defines and pattern
+  parameters (literals, `_`, constructor patterns, nested patterns,
+  guards) emit a real dispatcher instead of signalling.  Acceptance:
+  the same name may be defined by clauses with different patterns and
+  arities; a call selects the matching clause; a non-matching call
+  reports `No applicable clause`.
+- **A4 — second check of the lowered IR.**  Before emission, verify the
+  IR independently of the Aldor front end: every called name is
+  defined or built in, arities match declarations, `Setq` targets are
+  bound, constructors get their declared number of fields, and
+  `Break`/`Iterate` sit inside a loop.  Acceptance: each defect class
+  has a test that fails with a source position, and valid programs are
+  unchanged.
+- **A5 — remaining ABN nodes.**  Implement the node kinds Aldor emits
+  but the lowering still rejects: `Paren`, `Unit`, `Do`, `Let`,
+  `Quote`, `Select`, `Try`/`Except`/`Raise`, `Delay`, `Fluid`, `Free`,
+  `Fix`, `Hide`, `Builtin`, `DDefine`, `MDefine`, `MLambda`, `PLambda`,
+  `Documented`, `Nothing`, `Never`, `Default`.  Nodes whose semantics
+  cannot be represented (foreign imports) are reported with their
+  source position and named in the error, never silently dropped.
+  Acceptance: a corpus of programs using each node lowers and runs, or
+  is refused by name with a position.
+- **A6 — generated-code quality.**  Loop lowering must not leave
+  unused lexical bindings; a liveness pass removes dead `Let`
+  bindings and `Setq`s; simple constant folding removes `if t`/`if
+  nil`; every emitted top-level form carries the Aldor source position
+  (`file:line:col`), and emitter/verifier errors quote it.
+  Acceptance: the Aldor end-to-end files byte-compile without
+  `Unused lexical variable` warnings; folded branches disappear; a
+  failing emit names the source position.
 
 ### Stage 2: defects and System Fω
 
