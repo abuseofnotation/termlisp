@@ -1652,7 +1652,23 @@ which returns the generated Emacs Lisp source string, writes it to
 `:output`, and optionally byte-compiles it. It shells out to the real
 Aldor compiler, so it needs `aldor` on `PATH` (or `tl-aldor-program`) plus
 a FriCAS algebra directory; `tl-aldor-available-p` reports whether both are
-present, and the Aldor tests skip when they are not.
+present, and the Aldor tests skip when they are not. Pass
+`:library "axllib"` to link against the smaller `axllib` library instead
+of FriCAS (useful for tests that need its `SingleInteger` and `select`
+support).
+
+Control-flow nodes are lowered natively rather than through Aldor's
+Foam-to-Lisp export. That export is incomplete for exactly the nodes that
+matter here — `Throw` and `Catch` reach an `unhandled` fallback, `Protect`
+is not emitted, `Delay` has no code generator, and the output depends on
+the Foam Common Lisp runtime rather than the term-lisp reader. The
+lowering therefore maps `Raise`/`Try` to the existing `Catch`/`Throw` IR,
+adds `UnwindProtect` for `finally`, lowers `Select` to a single-evaluation
+comparison chain, treats `Nothing` as the absent value, and provides a
+memoized `Delay` thunk. `Quote` remains a named refusal because the Aldor
+parser never constructs it (`'a,b'` is an `Enum` matchfix). The ABN
+reader additionally resolves `exporter` and `original` syme refs and can
+read a position through a copied syme.
 
 ### I/O
 

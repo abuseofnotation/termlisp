@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1057/1057.
+- `make test` — the full ERT suite, currently 1064/1064.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -75,11 +75,11 @@ comparison must go through `tl-gnode--head`.
 
 Three consequences recorded with the decision:
 
-| item | action |
-|---|---|
-| (a) | `tl-type-parse*` accepts `Pi`, type-level lambda, literals, variables and applications in type position, and produces nodes |
-| (c) | the type-layer evaluator runs on nodes: `whnf`, `nf`, `quote`, beta, and matching against environment definitions |
-| (d) | metavariables gain levels and blocked-constraint retry; independent of the representation |
+|item|action                                                                                                                     |
+|----|---------------------------------------------------------------------------------------------------------------------------|
+|(a) |`tl-type-parse*` accepts `Pi`, type-level lambda, literals, variables and applications in type position, and produces nodes|
+|(c) |the type-layer evaluator runs on nodes: `whnf`, `nf`, `quote`, beta, and matching against environment definitions          |
+|(d) |metavariables gain levels and blocked-constraint retry; independent of the representation                                  |
 
 ## Decision: no host monad library
 
@@ -144,6 +144,18 @@ acceptance tests pass and `make compile` stays at 0 warnings.
   Acceptance: the Aldor end-to-end files byte-compile without
   `Unused lexical variable` warnings; folded branches disappear; a
   failing emit names the source position.
+- **A7 — remaining control nodes and syme refs.**  `Raise` throws a
+  record carrying the exception domain and its category chain; `Try`
+  compiles to `Catch`/`Throw`, with `UnwindProtect` for `finally`;
+  `Select` evaluates its test once and compares cases with `equal`;
+  `Never` aborts, `Nothing` is the absent value, `Except` keeps its
+  underlying type, and `Delay` is a memoized thunk (`Force` is the
+  internal consumer).  `Quote` stays refused by name because the
+  parser never constructs it.  The ABN reader resolves `exporter` and
+  `original` syme refs and reads positions through copied symes.
+  Acceptance: synthetic lowering tests cover every node, a real
+  `axllib` source exercises `try`/`catch`/`finally`/`select`/`never`,
+  and the reader accessors are tested.
 
 ### Stage 2: defects and System Fω
 

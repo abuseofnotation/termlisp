@@ -217,6 +217,23 @@ variable that is deliberately being used at several."
 (defun tl-infer-ir-Catch (env expr)
   (tl-infer env (nth 2 expr)))
 
+(defun tl-infer-ir-UnwindProtect (env expr)
+  "Type a protected form whose cleanup is evaluated for effect."
+  (let* ((r (tl-infer env (nth 1 expr)))
+         (b (cdr r)))
+    (tl-infer (tl-zonk-env env b) (nth 2 expr))
+    (cons (car r) b)))
+
+(defun tl-infer-ir-Delay (env expr)
+  "A delayed expression has a fresh result type."
+  (let ((r (tl-infer env (nth 1 expr))))
+    (cons (tl-fresh-tvar) (cdr r))))
+
+(defun tl-infer-ir-Force (env expr)
+  "Forcing a delayed value yields a fresh result type."
+  (let ((r (tl-infer env (nth 1 expr))))
+    (cons (tl-fresh-tvar) (cdr r))))
+
 (defun tl-infer-ir-and-or (env expr)
   (let ((b nil))
     (dolist (e (cdr expr))
@@ -429,6 +446,9 @@ whole program."
 (tl-ir-register 'While #'tl-infer-ir-While)
 (tl-ir-register 'if #'tl-infer-ir-if)
 (tl-ir-register 'Catch #'tl-infer-ir-Catch)
+(tl-ir-register 'UnwindProtect #'tl-infer-ir-UnwindProtect)
+(tl-ir-register 'Delay #'tl-infer-ir-Delay)
+(tl-ir-register 'Force #'tl-infer-ir-Force)
 (tl-ir-register 'and #'tl-infer-ir-and-or)
 (tl-ir-register 'or #'tl-infer-ir-and-or)
 (tl-ir-register 'Break #'tl-infer-ir-polymorphic)

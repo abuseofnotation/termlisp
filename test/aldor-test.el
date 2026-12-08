@@ -123,6 +123,68 @@
             (should (equal (funcall 'sumTo 100) 5050))))
       (delete-directory dir t))))
 
+(ert-deftest tl-aldor-e2e-try-select-never ()
+  "Try, raise, finally, select, and never from real axllib source."
+  (skip-unless
+   (and (tl-aldor-available-p)
+        (file-exists-p
+         (expand-file-name "~/.local/share/lib/libaxllib.al"))))
+  (let ((source
+         (tl-test--compile-load
+          "exc"
+          (concat "#include \"axllib\"\n"
+                  "import from SingleInteger, Boolean;\n"
+                  "\n"
+                  "define Boom: Category == with;\n"
+                  "Boom: Boom@Category == add;\n"
+                  "\n"
+                  "f(n: SingleInteger): SingleInteger == {\n"
+                  "  n = 0 => throw Boom;\n"
+                  "  n\n"
+                  "}\n"
+                  "\n"
+                  "g(n: SingleInteger): SingleInteger == {\n"
+                  "  try f(n) catch E in {\n"
+                  "    E has Boom => -1;\n"
+                  "    n\n"
+                  "  }\n"
+                  "}\n"
+                  "\n"
+                  "h(n: SingleInteger): SingleInteger == {\n"
+                  "  try f(n) catch E in {\n"
+                  "    E has Boom => -1;\n"
+                  "    n\n"
+                  "  } finally {\n"
+                  "    99\n"
+                  "  }\n"
+                  "}\n"
+                  "\n"
+                  "sel(n: SingleInteger): SingleInteger == {\n"
+                  "  select n in {\n"
+                  "    0 => 10;\n"
+                  "    1 => 20;\n"
+                  "    30\n"
+                  "  }\n"
+                  "}\n"
+                  "\n"
+                  "chk(n: SingleInteger): SingleInteger == {\n"
+                  "  n = 3 => never;\n"
+                  "  n\n"
+                  "}\n")
+          "axllib")))
+    (should (string-match-p "catch 'tl-raise" source))
+    (should (string-match-p "unwind-protect" source))
+    (should (string-match-p "(error \"never\")" source))
+    (should (equal (funcall 'g 0) -1))
+    (should (equal (funcall 'g 5) 5))
+    (should (equal (funcall 'h 0) -1))
+    (should (equal (funcall 'h 5) 5))
+    (should (equal (funcall 'sel 0) 10))
+    (should (equal (funcall 'sel 1) 20))
+    (should (equal (funcall 'sel 9) 30))
+    (should (equal (funcall 'chk 2) 2))
+    (should-error (funcall 'chk 3) :type 'error)))
+
 (ert-deftest tl-aldor-e2e-tail ()
   "Self tail calls from real .as compile to loops with constant stack."
   (skip-unless (tl-aldor-available-p))
@@ -201,6 +263,33 @@
   ;; Aldor digit-name escapes (\1 = name 1) read via Elisp's backslash.
   (let ((form (read (tl-abn--escape-pipes "(|name| . \\1)"))))
     (should (equal (symbol-name (cdr form)) "1"))))
+
+(ert-deftest tl-abn-syme-refs ()
+  "Exporter, original, and source-position refs resolve through ABN."
+  (let* ((abn
+          (tl-abn-resolve
+           (list '(|Id| (|syme| |ref| . 0))
+                 (vector '((|name| . |n|)
+                           (|srcpos| "a.as" 2 3)
+                           (|type| |ref| . 0)
+                           (|original| |ref| . 1))
+                         '((|name| . |n0|)
+                           (|srcpos| "a.as" 1 2))
+                         '((|name| . |n1|)
+                           (|original| |ref| . 1)))
+                 (vector '(|Id| (|name| . |Integer|))))))
+         (syme (tl-abn-id-syme (tl-abn-tree abn)))
+         (original (tl-abn-syme-original abn syme))
+         (copy (tl-abn-syme-ref abn syme 'original)))
+    (should (eq (tl-abn-syme-name syme) 'n))
+    (should (eq (car (tl-abn-syme-type abn syme)) 'Id))
+    (should (eq (tl-abn-syme-name original) 'n0))
+    (should (eq copy original))
+    (should (equal (tl-abn-syme-srcpos abn syme) '("a.as" 2 3)))
+    ;; A copied syme with no position of its own falls back to the
+    ;; original's position.
+    (should (equal (tl-abn-syme-srcpos abn (aref (tl-abn-symes abn) 2))
+                   '("a.as" 1 2)))))
 
 ;;; Sequence lowering: early exits, locals by substitution
 
@@ -481,8 +570,9 @@ The %p<i> placeholders become bound to the actual arguments."
 
 ;;; End to end: blocks with early exits and locals
 
-(defun tl-test--compile-load (name source)
+(defun tl-test--compile-load (name source &optional library)
   "Compile Aldor SOURCE named NAME in a temp dir; load the result.
+LIBRARY is passed to `tl-aldor-compile-file'; nil means fricas.
 Return the generated source string."
   (let* ((dir (make-temp-file (format "tl-%s" name) t))
          (as-file (expand-file-name (concat name ".as") dir))
@@ -490,7 +580,8 @@ Return the generated source string."
     (unwind-protect
         (progn
           (with-temp-file as-file (insert source))
-          (let ((generated (tl-aldor-compile-file as-file :output el-file)))
+          (let ((generated (tl-aldor-compile-file as-file :output el-file
+                                                  :library library)))
             (with-temp-buffer
               (insert-file-contents el-file)
               (condition-case nil
@@ -1006,20 +1097,120 @@ builtin operator mapping."
 
 (ert-deftest tl-aldor-lower-refuses-unknown-node-by-name ()
   "An unrepresentable node is refused by name with its position."
-  (let* ((tree '(|Select| (|srcpos| "a.as" 2 3)
-                          (|LitInteger| "1")))
+  (let* ((tree '(|Bogus| (|srcpos| "a.as" 2 3)
+                        (|LitInteger| "1")))
          (err (should-error (tl-test--lower-tree tree)
                             :type 'termlisp-aldor-error))
          (msg (error-message-string err)))
-    (should (string-match-p "Select" msg))
+    (should (string-match-p "Bogus" msg))
     (should (string-match-p "a\\.as:2:3" msg))))
 
-(ert-deftest tl-aldor-lower-refuses-nothing-and-never ()
-  (dolist (tree '((|Nothing|) (|Never|)))
-    (let* ((err (should-error (tl-test--lower-tree tree)
-                              :type 'termlisp-aldor-error))
-           (msg (error-message-string err)))
-      (should (string-match-p (format "%s" (car tree)) msg)))))
+(defun tl-test--eval-tree (tree)
+  "Lower, emit, and evaluate a bare ABN TREE, returning its value."
+  (eval (car (tl-emit-program (tl-test--lower-tree tree))) t))
+
+(ert-deftest tl-aldor-lower-nothing-and-never ()
+  (should (equal (tl-test--lower-tree '(|Nothing|)) '(nil)))
+  (should (equal (tl-test--lower-tree '(|Never|)) '((error "never"))))
+  (should-error (tl-test--eval-tree '(|Never|)) :type 'error))
+
+(ert-deftest tl-aldor-lower-select ()
+  "Select evaluates its test once and takes the first matching case."
+  (let ((tree '( |Select| (|LitInteger| "2")
+                 (|Sequence|
+                  (|Exit| (|Test| (|LitInteger| "1")) (|LitInteger| "10"))
+                  (|Exit| (|Test| (|LitInteger| "2")) (|LitInteger| "20"))
+                  (|LitInteger| "30")))))
+    (should (equal (tl-test--eval-tree tree) 20))
+    (should (equal (tl-test--eval-tree
+                    '( |Select| (|LitInteger| "9")
+                       (|Sequence|
+                        (|Exit| (|Test| (|LitInteger| "1"))
+                                (|LitInteger| "10"))
+                        (|LitInteger| "30"))))
+                   30))
+    ;; String constants compare by content, not identity.
+    (should (equal (tl-test--eval-tree
+                    '( |Select| (|LitString| "b")
+                       (|Sequence|
+                        (|Exit| (|Test| (|LitString| "a"))
+                                (|LitInteger| "1"))
+                        (|Exit| (|Test| (|LitString| "b"))
+                                (|LitInteger| "2"))
+                        (|LitInteger| "3"))))
+                   2))))
+
+(ert-deftest tl-aldor-lower-try-raise ()
+  "A raised domain is matched by the except clause's `Has' test."
+  (let ((tree '( |Try|
+                 (|Raise| (|Id| (|name| . |Boom|)))
+                 (|Id| (|name| . |E|))
+                 (|Sequence|
+                  (|Exit|
+                   (|Test| (|Has| (|Id| (|name| . |E|))
+                                  (|Id| (|name| . |Boom|))))
+                   (|LitInteger| "7"))
+                  (|LitInteger| "9"))
+                 nil)))
+    (should (equal (tl-test--eval-tree tree) 7))
+    ;; A parameterized exception domain raises under its head name.
+    (should
+     (equal
+      (tl-test--eval-tree
+       '( |Try|
+          (|Raise| (|Apply| (|Id| (|name| . |Boom|))
+                            (|LitInteger| "1")))
+          (|Id| (|name| . |E|))
+          (|Sequence|
+           (|Exit| (|Test| (|Has| (|Id| (|name| . |E|))
+                                  (|Apply| (|Id| (|name| . |Boom|))
+                                           (|LitInteger| "1"))))
+                   (|LitInteger| "8"))
+           (|LitInteger| "9"))
+          nil))
+      8)))
+  ;; No matching handler: the exception propagates.
+  (should-error
+   (tl-test--eval-tree
+    '( |Try|
+       (|Raise| (|Id| (|name| . |Boom|)))
+       (|Id| (|name| . |E|))
+       (|Sequence|
+        (|Exit| (|Test| (|Has| (|Id| (|name| . |E|))
+                               (|Id| (|name| . |Other|))))
+                (|LitInteger| "1")))
+       nil))
+   :type 'error))
+
+(ert-deftest tl-aldor-lower-try-finally ()
+  "A finally clause is emitted as unwind-protect around the handler."
+  (let* ((tree '( |Try| (|LitInteger| "1")
+                  (|Id| (|name| . |E|)) nil (|LitInteger| "2")))
+         (ir (car (tl-test--lower-tree tree)))
+         (el (car (tl-emit-program (list ir)))))
+    (should (equal (car ir) 'UnwindProtect))
+    (should (equal (car el) 'unwind-protect))
+    (should (equal (eval el t) 1))))
+
+(ert-deftest tl-aldor-lower-except-and-quote ()
+  "A type-level except keeps its underlying type; Quote still refuses."
+  (should (equal (tl-test--lower-tree
+                  '(|Except| (|LitInteger| "7")
+                             (|Id| (|name| . |Boom|))))
+                 '(7)))
+  (should-error (tl-test--lower-tree '(|Quote| (|LitInteger| "7")))
+                :type 'termlisp-aldor-error))
+
+(ert-deftest tl-aldor-lower-delay ()
+  "Delay builds a memoized thunk; Force consumes it."
+  (let* ((tree '(|Delay| (|LitInteger| "42")))
+         (ir (car (tl-test--lower-tree tree)))
+         (el (car (tl-emit-program (list ir))))
+         (thunk (eval el t)))
+    (should (eq (car ir) 'Delay))
+    (should (functionp thunk))
+    (should (equal (funcall thunk) 42))
+    (should (equal (funcall thunk) 42))))
 
 (ert-deftest tl-aldor-e2e-loop ()
   "Segment and list iterators, while, repeat, break, mutation."

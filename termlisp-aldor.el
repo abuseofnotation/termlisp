@@ -746,18 +746,36 @@ ABN is the tree NODE came from."
           (setq forms (append (tl-aldor--lower-define abn inner) forms)))
         (nreverse forms)))))
 
+(defvar tl-aldor--exception-var nil
+  "While lowering an except clause, (ID-NAME . IR-VARIABLE).
+The variable holds the raised exception record.  `Has' tests on
+ID-NAME become runtime category checks on that record, and a
+`throw' of ID-NAME re-raises the original exception unchanged.")
+
 (defun tl-aldor--lower-has (abn node)
   "Return True or False for a `Has' NODE decided from the domain table.
-ABN holds the resolved tables."
+ABN holds the resolved tables.  Inside an except clause, a test on
+the bound exception identifier is emitted as a runtime check of the
+raised record instead of being decided statically."
   (let* ((left (nth 1 node))
          (right (nth 2 node))
          (lkey (tl-aldor--type-key abn left))
          (rkey (tl-aldor--type-key abn right))
          (lname (if (consp lkey) (car lkey) lkey))
-         (rname (if (consp rkey) (car rkey) rkey))
+         (rname (or (if (consp rkey) (car rkey) rkey)
+                    (tl-aldor--raise-domain-name right)))
          (domain (and lname (gethash lname tl-aldor--domains)))
          (inst (and lname (cdr (assq lname tl-aldor--instance-env)))))
     (cond
+     ((and tl-aldor--exception-var
+           (tl-abn-node-p left 'Id)
+           (eq (tl-abn-id-name left) (car tl-aldor--exception-var)))
+      (let ((target (or rname (tl-aldor--raise-domain-name right))))
+        (if target
+            (let ((var (cdr tl-aldor--exception-var)))
+              `(or (eq (Field ,var 1) (quote ,target))
+                   (memq (quote ,target) (Field ,var 2))))
+          'False)))
      ((or (null rname) (eq lname rname)) 'True)
      (domain
       (if (memq rname (tl-aldor--category-chain domain)) 'True 'False))
@@ -792,16 +810,18 @@ ABN holds the resolved tables."
 Options plist:
   :output FILE       write the generated source to FILE
   :byte-compile     also byte-compile the output (requires :output)
+  :library NAME     Aldor library to link (default \"fricas\")
 Return the generated Emacs Lisp source string."
   (let ((output (plist-get opts :output))
-        (byte-compile (plist-get opts :byte-compile)))
+        (byte-compile (plist-get opts :byte-compile))
+        (library (or (plist-get opts :library) "fricas")))
     (when (and byte-compile (not output))
       (signal 'termlisp-aldor-error
               '(":byte-compile requires :output")))
     (let ((abn-file (make-temp-file "termlisp-aldor-" nil ".abn")))
       (unwind-protect
           (progn
-            (tl-aldor--run-compiler as-file abn-file)
+            (tl-aldor--run-compiler as-file abn-file library)
             (let ((source (tl-aldor-source
                            (tl-aldor-lower-abn-file abn-file))))
               (when output
@@ -813,11 +833,15 @@ Return the generated Emacs Lisp source string."
         (when (file-exists-p abn-file)
           (delete-file abn-file))))))
 
-(defun tl-aldor--run-compiler (as-file abn-file)
-  "Run the Aldor compiler on AS-FILE, producing ABN-FILE."
-  (let ((algebra (tl-aldor-fricas-algebra-dir))
-        (as-file (expand-file-name as-file)))
-    (unless (file-directory-p algebra)
+(defun tl-aldor--run-compiler (as-file abn-file &optional library)
+  "Run the Aldor compiler on AS-FILE, producing ABN-FILE.
+LIBRARY defaults to \"fricas\"; other libraries (such as \"axllib\")
+are linked without the FriCAS algebra search path."
+  (let* ((library (or library "fricas"))
+         (fricas (equal library "fricas"))
+         (algebra (and fricas (tl-aldor-fricas-algebra-dir)))
+         (as-file (expand-file-name as-file)))
+    (when (and fricas (not (file-directory-p algebra)))
       (signal 'termlisp-aldor-error
               (list (format "FriCAS algebra directory missing: %s" algebra))))
     (unless (file-exists-p as-file)
@@ -825,12 +849,13 @@ Return the generated Emacs Lisp source string."
               (list (format "No such file: %s" as-file))))
     (let ((default-directory (file-name-directory (expand-file-name abn-file))))
       (with-temp-buffer
-        (let ((status (call-process (tl-aldor-program-path) nil t nil
-                                    "-O"
-                                    (format "-Fabn=%s" abn-file)
-                                    "-lfricas"
-                                    "-Y" algebra "-I" algebra
-                                    as-file)))
+        (let ((status (apply #'call-process (tl-aldor-program-path) nil t nil
+                             "-O"
+                             (format "-Fabn=%s" abn-file)
+                             (format "-l%s" library)
+                             (append (and fricas (list "-Y" algebra
+                                                       "-I" algebra))
+                                     (list as-file)))))
           (when tl-aldor-verbose
             (message "%s" (buffer-string)))
           (unless (eq status 0)
@@ -1295,6 +1320,147 @@ binds them as real variables."
                               (car-safe node) (nth 0 pos) (nth 1 pos) (nth 2 pos))
                     (format "Unsupported ABN node |%s|" (car-safe node)))))))
 
+(defun tl-aldor--exit-sequence (abn items env no-match)
+  "Lower ITEMS as a sequence of tests and statements.
+An (Exit (Test COND) VALUE) item is a conditional early result; any
+other item runs for its effect, and the final item supplies the
+value.  NO-MATCH is the form to evaluate when no exit condition
+holds and no final statement supplies a value.  ABN holds the tree;
+ENV is the lexical environment."
+  (cond
+   ((null items) no-match)
+   ((and (null (cdr items))
+         (not (tl-abn-node-p (car items) 'Exit)))
+    (tl-aldor--lower-expr abn (car items) env))
+   ((tl-abn-node-p (car items) 'Exit)
+    (let ((item (car items)))
+      `(if ,(tl-aldor--lower-expr abn (nth 1 item) env)
+           ,(tl-aldor--lower-expr abn (nth 2 item) env)
+         ,(tl-aldor--exit-sequence abn (cdr items) env no-match))))
+   (t
+    `(Seq ,(tl-aldor--lower-expr abn (car items) env)
+          ,(tl-aldor--exit-sequence abn (cdr items) env no-match)))))
+
+(defun tl-aldor--sequence-items (node)
+  "Return the items of a Sequence NODE, or a singleton list."
+  (if (tl-abn-node-p node 'Sequence) (cdr node) (list node)))
+
+(defun tl-aldor--lower-select (abn node env)
+  "Lower a `Select' NODE: evaluate the test once, then compare cases.
+ABN holds the tree and ENV the lexical environment.  `equal' is the
+implicit case comparison, so string constants compare by content and
+symbols and numbers still compare by value."
+  (let* ((test (nth 1 node))
+         (items (tl-aldor--sequence-items (nth 2 node)))
+         (var (tl-aldor--gen-fresh "%select")))
+    `(Let ((,var ,(tl-aldor--lower-expr abn test env)))
+       ,(tl-aldor--select-body abn items var env nil))))
+
+(defun tl-aldor--select-constant (abn node env)
+  "Lower select case constant NODE.
+Integer and string literals keep their value; any other identifier
+is a symbolic constant and is quoted.  ABN is the tree, ENV the
+environment."
+  (cond
+   ((tl-abn-node-p node 'LitInteger) (string-to-number (nth 1 node)))
+   ((tl-abn-node-p node 'LitFloat) (string-to-number (nth 1 node)))
+   ((tl-abn-node-p node 'LitString) (nth 1 node))
+   ((tl-abn-node-p node 'Id)
+    (let ((name (tl-abn-id-name node)))
+      (cond ((null name) (tl-aldor--lower-expr abn node env))
+            ((string-match-p "\\`[0-9]+\\'" (symbol-name name))
+             (string-to-number (symbol-name name)))
+            ((eq name 'true) 'True)
+            ((eq name 'false) 'False)
+            (t (list 'quote name)))))
+   (t (tl-aldor--lower-expr abn node env))))
+
+(defun tl-aldor--select-body (abn items var env no-match)
+  "Lower select ITEMS against the already evaluated VAR.
+ABN and ENV supply the tree and lexical environment; NO-MATCH is the
+value when no case matches."
+  (cond
+   ((null items) no-match)
+   ((and (null (cdr items))
+         (not (tl-abn-node-p (car items) 'Exit)))
+    (tl-aldor--lower-expr abn (car items) env))
+   ((tl-abn-node-p (car items) 'Exit)
+    (let ((item (car items)))
+      `(if (equal ,var ,(tl-aldor--select-constant abn (nth 1 item) env))
+           ,(tl-aldor--lower-expr abn (nth 2 item) env)
+         ,(tl-aldor--select-body abn (cdr items) var env no-match))))
+   (t
+    `(Seq ,(tl-aldor--lower-expr abn (car items) env)
+          ,(tl-aldor--select-body abn (cdr items) var env no-match)))))
+
+(defun tl-aldor--raise-domain-name (expr)
+  "Return the domain name raised by EXPR, or nil.
+An exception may be a bare domain identifier or a parameterized
+domain application such as `ZeroDivide(Integer)'."
+  (cond ((tl-abn-node-p expr 'Id) (tl-abn-id-name expr))
+        ((and (tl-abn-node-p expr 'Apply)
+              (tl-abn-node-p (nth 1 expr) 'Id))
+         (tl-abn-id-name (nth 1 expr)))
+        (t nil)))
+
+(defun tl-aldor--lower-raise (abn expr env)
+  "Lower `Raise' EXPR to a throw caught by the enclosing `Try'.
+The exception record carries the raised domain name and its category
+chain so an except clause can decide `E has C' at runtime.  ABN
+holds the tree and ENV the lexical environment."
+  (if (and tl-aldor--exception-var
+           (tl-abn-node-p expr 'Id)
+           (eq (tl-abn-id-name expr) (car tl-aldor--exception-var)))
+      ;; `throw E' inside a handler re-raises the original exception.
+      (list 'Throw 'tl-raise (cdr tl-aldor--exception-var))
+    (let* ((name (tl-aldor--raise-domain-name expr))
+           (domain (and name (gethash name tl-aldor--domains)))
+           (categories (and domain (tl-aldor--category-chain domain))))
+      (if name
+          `(Throw tl-raise
+                  (Record 'raise (quote ,name) (quote ,categories)))
+        `(Throw tl-raise
+                (Record 'raise ,(tl-aldor--lower-expr abn expr env) '()))))))
+
+(defun tl-aldor--lower-except (abn node id var env)
+  "Lower an except clause NODE.
+ID is the exception identifier, VAR the IR variable holding the
+raised record, ABN and ENV the tree and lexical environment.  A
+clause that falls through re-raises the original exception."
+  (let* ((items (and node (tl-aldor--sequence-items node)))
+         (tl-aldor--exception-var (cons id var))
+         (env (cons (cons id `(Field ,var 1)) env)))
+    (tl-aldor--exit-sequence abn items env (list 'Throw 'tl-raise var))))
+
+(defun tl-aldor--lower-try (abn node env)
+  "Lower `Try' NODE using Catch, Throw, and UnwindProtect.
+ABN holds the tree and ENV the lexical environment.  The handler is
+evaluated outside the catch so an exception raised by a handler
+propagates to the enclosing try."
+  (let* ((expr (nth 1 node))
+         (id-node (nth 2 node))
+         (except (nth 3 node))
+         (always (nth 4 node))
+         (id (and (tl-abn-node-p id-node 'Id) (tl-abn-id-name id-node)))
+         (result (tl-aldor--gen-fresh "%try"))
+         (raised (tl-aldor--gen-fresh "%raised"))
+         (protected
+          `(Let ((,result
+                  (Catch tl-raise
+                    (Record 'ok ,(tl-aldor--lower-expr abn expr env)))))
+             (if (eq (Field ,result 0) 'ok)
+                 (Field ,result 1)
+               ,(if id
+                    `(Let ((,raised ,result))
+                       ,(tl-aldor--lower-except
+                         abn except id raised env))
+                  (list 'Throw 'tl-raise result)))))
+         (cleanup (and always
+                       (tl-aldor--lower-expr abn always env))))
+    (if cleanup
+        (list 'UnwindProtect protected cleanup)
+      protected)))
+
 (defun tl-aldor--lower-expr (abn expr env)
   "Lower expression EXPR to a termlisp form.
 ABN is the enclosing `tl-abn'; ENV is an alist mapping names in scope
@@ -1369,9 +1535,20 @@ to their lowered substitution forms (parameters map to themselves)."
     ('PLambda (tl-aldor--lower-lambda abn expr env))
     ;; Macro definitions have no runtime value.
     ((or 'MDefine 'MLambda) nil)
-    ;; Nodes whose semantics cannot be represented here.
-    ((or 'Nothing 'Never 'Select 'Try 'Except 'Raise 'Delay 'Quote)
-     (tl-aldor--unsupported expr))
+    ;; A missing child is a syntactic placeholder; in expression
+    ;; position it contributes no value.
+    ('Nothing nil)
+    ;; A path that cannot be reached aborts the computation.
+    ('Never '(error "never"))
+    ('Select (tl-aldor--lower-select abn expr env))
+    ('Try (tl-aldor--lower-try abn expr env))
+    ;; A type-level exception restriction keeps its underlying type.
+    ('Except (tl-aldor--lower-expr abn (nth 1 expr) env))
+    ('Raise (tl-aldor--lower-raise abn (nth 1 expr) env))
+    ;; `delay e' is a memoized thunk; `Force' is its only consumer.
+    ('Delay (list 'Delay (tl-aldor--lower-expr abn (nth 1 expr) env)))
+    ;; The parser never constructs Quote, but an old ABN file may.
+    ('Quote (tl-aldor--unsupported expr))
     ;; `assert c' checks at runtime.
     ('Assert `(if ,(tl-aldor--lower-expr abn (nth 1 expr) env)
                   nil

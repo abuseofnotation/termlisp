@@ -212,6 +212,13 @@ emitter errors quote."
     (tl-emit--free-vars (nth 2 expr)))
    ((eq (car expr) 'Throw)
     (tl-emit--free-vars (nth 2 expr)))
+   ((eq (car expr) 'UnwindProtect)
+    (append (tl-emit--free-vars (nth 1 expr))
+            (tl-emit--free-vars (nth 2 expr))))
+   ((eq (car expr) 'Delay)
+    (tl-emit--free-vars (nth 1 expr)))
+   ((eq (car expr) 'Force)
+    (tl-emit--free-vars (nth 1 expr)))
    ((memq (car expr) '(Break Iterate)) nil)
    (t
     ;; Include a symbol head: a `Let'-bound function value is called
@@ -229,6 +236,7 @@ emitter errors quote."
     (and (tl-emit--pure-p (nth 1 expr))
          (tl-emit--pure-p (nth 2 expr))
          (tl-emit--pure-p (nth 3 expr))))
+   ((eq (car expr) 'Delay) t)
    ((memq (car expr)
           '(+ - * / < <= > >= eq neq not and or
             zerop even? odd? quo mod truncate expt
@@ -301,6 +309,11 @@ LOOP-P says whether the form sits in a loop body."
                     (cddr form))))
       ('Catch
        `(Catch ,(nth 1 form) ,(tl-emit--prune-form (nth 2 form) 'lambda)))
+      ('UnwindProtect
+       `(UnwindProtect ,(tl-emit--prune-form (nth 1 form) nil)
+                       ,(tl-emit--prune-form (nth 2 form) nil)))
+      ('Delay
+       `(Delay ,(tl-emit--prune-form (nth 1 form) 'lambda)))
       ('if
        (let ((test (tl-emit--prune-form (nth 1 form) loop-p))
              (then (tl-emit--prune-form (nth 2 form) loop-p))
@@ -662,6 +675,30 @@ PARAMS is the parameter list; BODY is the rewritten body."
            (signal 'termlisp-emit-error
                    (list (format "Bad Catch: %S" expr))))
          `(catch ',(nth 1 expr) ,(tl-emit--expr (nth 2 expr) ctx)))
+        ((eq (car expr) 'UnwindProtect)
+         (unless (= (length expr) 3)
+           (signal 'termlisp-emit-error
+                   (list (format "Bad UnwindProtect: %S" expr))))
+         `(unwind-protect
+              ,(tl-emit--expr (nth 1 expr) ctx)
+            ,(tl-emit--expr (nth 2 expr) ctx)))
+        ((eq (car expr) 'Delay)
+         (unless (= (length expr) 2)
+           (signal 'termlisp-emit-error
+                   (list (format "Bad Delay: %S" expr))))
+         (let ((done (make-symbol "delay-done"))
+               (value (make-symbol "delay-value")))
+           `(let ((,done nil) (,value nil))
+              (lambda ()
+                (unless ,done
+                  (setq ,value ,(tl-emit--expr (nth 1 expr) ctx)
+                        ,done t))
+                ,value))))
+        ((eq (car expr) 'Force)
+         (unless (= (length expr) 2)
+           (signal 'termlisp-emit-error
+                   (list (format "Bad Force: %S" expr))))
+         `(funcall ,(tl-emit--expr (nth 1 expr) ctx)))
         ((eq (car expr) 'Break)
          (unless (= (length expr) 1)
            (signal 'termlisp-emit-error

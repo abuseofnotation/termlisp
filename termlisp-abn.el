@@ -9,6 +9,13 @@
 ;; annotations indexing SEFOS.  `tl-abn-resolve' splices the indexed
 ;; syme entry into each Id node so downstream code can read names
 ;; directly, and keeps the tables for type lookups.
+;;
+;; A syme may also carry `exporter', `original', and `implicit' refs.
+;; Those index SYMES rather than SEFOS; `tl-abn-syme-ref' follows
+;; either kind, so a resolved symbol can be traced back to the
+;; declaration it was imported or copied from.  The refs stay raw in
+;; the tree because the same key means different tables in different
+;; positions; the accessors are the stable API.
 
 ;;; Code:
 
@@ -159,11 +166,40 @@ carrying a bare (|name| . SYM) annotation.  Use
 (defun tl-abn-syme-type (abn syme)
   "Return the type expression of SYME in ABN, or nil.
 The type annotation is spliced from the sefo table of ABN."
-  (let ((ty (cdr (assq 'type syme))))
-    (cond ((null ty) nil)
-          ((and (consp ty) (eq (car ty) 'ref))
-           (aref (tl-abn-sefos abn) (cdr ty)))
-          (t ty))))
+  (tl-abn-syme-ref abn syme 'type))
+
+(defun tl-abn-syme-ref (abn syme key)
+  "Return SYME's KEY annotation resolved through ABN.
+A `type' ref indexes the sefo table; every other ref (`exporter',
+`original', `implicit') indexes the syme table.  An unspliced
+annotation is returned as is, and nil means the key is absent."
+  (let ((cell (cdr (assq key syme))))
+    (cond
+     ((null cell) nil)
+     ((and (consp cell) (eq (car cell) 'ref) (integerp (cdr cell)))
+      (let ((table (if (eq key 'type)
+                       (tl-abn-sefos abn)
+                     (tl-abn-symes abn))))
+        (if (< (cdr cell) (length table))
+            (aref table (cdr cell))
+          cell)))
+     (t cell))))
+
+(defun tl-abn-syme-original (abn syme)
+  "Return the original syme SYME was copied from in ABN, or nil."
+  (tl-abn-syme-ref abn syme 'original))
+
+(defun tl-abn-syme-exporter (abn syme)
+  "Return the syme that exported SYME in ABN, or nil."
+  (tl-abn-syme-ref abn syme 'exporter))
+
+(defun tl-abn-syme-srcpos (abn syme)
+  "Return the (FILE LINE COL) source position of SYME in ABN, or nil.
+The position may live on the syme itself or on the original it was
+copied from."
+  (let ((own (cdr (assq 'srcpos syme)))
+        (orig (tl-abn-syme-original abn syme)))
+    (or own (and orig (cdr (assq 'srcpos orig))))))
 
 (defun tl-abn-id-srcpos (id)
   "Return the (FILE LINE COL) srcpos list of Id node ID, or nil."

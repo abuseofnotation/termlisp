@@ -33,6 +33,7 @@
     Record Union Field FieldSet UnionCase
     ApplyTuple NewArray ArrayRef ArraySet NewRef ListToVector
     Seq Let While Setq Catch Break Iterate Throw
+    UnwindProtect Delay Force memq
     if lambda quote %guard)
   "IR heads that are neither user definitions nor host functions.")
 
@@ -224,6 +225,15 @@ CTX holds the program's declarations and POS its source position."
     (unless (and (= (length expr) 3) (symbolp (nth 1 expr)))
       (tl-verify--fail (format "bad Throw %S" expr) pos))
     (tl-verify--walk (nth 2 expr) env loop ctx pos))
+   ((eq (car expr) 'UnwindProtect)
+    (unless (= (length expr) 3)
+      (tl-verify--fail (format "bad UnwindProtect %S" expr) pos))
+    (tl-verify--walk (nth 1 expr) env loop ctx pos)
+    (tl-verify--walk (nth 2 expr) env loop ctx pos))
+   ((memq (car expr) '(Delay Force))
+    (unless (= (length expr) 2)
+      (tl-verify--fail (format "bad %s %S" (car expr) expr) pos))
+    (tl-verify--walk (nth 1 expr) env loop ctx pos))
    ((eq (car expr) 'Seq)
     (dolist (body (cdr expr))
       (tl-verify--walk body env loop ctx pos)))
