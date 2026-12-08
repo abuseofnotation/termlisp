@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1084/1084.
+- `make test` — the full ERT suite, currently 1092/1092.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -117,6 +117,18 @@ dependency; it has been removed from the build and the user-facing docs.
   that to the prelude, where the reader and the typechecker see it.
   Acceptance: the fence reports the rogue builtin by name, pass-through
   is unchanged, and the primitive sources build no closures.
+- **L3 — one notation for opaque values.**  `tl-builtin-fn`,
+  `tl-closure`, `tl-function`, `tl-partial` and the macro splice register
+  a printer in `tl-value-printers`, so `termlisp-value->string`,
+  `(format "~a" …)` and `print` agree: `#<primitive +>`, `#<closure>`,
+  `#<function>`, `#<partial>`, `#<splice>`.  Neither renderer walks a
+  body, an environment or an argument thunk any more, and error messages
+  spell a value through the same alist (`tl-value->message`) in the
+  builtins, the I/O runtime and the numeric tower, so a wrong-type error
+  says `got #<closure>` instead of the struct.  Acceptance: the REPL,
+  `format` and `print` agree on every shape, `print` of a closure writes
+  only `#<closure>`, and the two wrong-type errors on a closure name the
+  shape.
 
 ### Stage 4: front-end substrate
 

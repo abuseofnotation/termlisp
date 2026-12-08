@@ -471,7 +471,7 @@ non-finite float or a PREC below one signals `termlisp-eval-error'."
            (math-div (math-make-float (nth 1 x) 0) (nth 2 x)))
           ((tl-bigfloat-p x) (math-normalize x))
           (t (signal 'termlisp-eval-error
-                     (list (format "bigfloat expects a number, got %S" x)))))))
+                     (list (format "bigfloat expects a number, got %s" (tl-value->message x))))))))
 
 ;; The bigfloat owns its printed form (see `tl-value-printers'); the
 ;; renderers in `termlisp-builtins' and `termlisp-eval' consult it.
@@ -745,12 +745,12 @@ An inexact integer such as 5.0 is accepted, as R6RS's `gcd' and `lcm'
 require; a non-integral value is not."
   (unless (tl-num-integer-p x)
     (signal 'termlisp-type-error
-            (list (format "%s expects an integer, got %S" name x))))
+            (list (format "%s expects an integer, got %s" name (tl-value->message x)))))
   (let ((e (tl-num-exact x)))
     (cond ((integerp e) e)
           ((and (tl-fraction-p e) (= (nth 2 e) 1)) (nth 1 e))
           (t (signal 'termlisp-type-error
-                     (list (format "%s expects an integer, got %S" name x)))))))
+                     (list (format "%s expects an integer, got %s" name (tl-value->message x))))))))
 
 (defun tl-num-gcd2 (a b)
   "Return the greatest common divisor of the integers A and B.
@@ -923,7 +923,7 @@ inexact zero, which is what R6RS's `real-valued?' asks."
         ((floatp x) (tl--bigfloat->exact (tl--double->bigfloat x)))
         ((tl-bigfloat-p x) (tl--bigfloat->exact x))
         (t (signal 'termlisp-type-error
-                   (list (format "Expected a real number, got %S" x))))))
+                   (list (format "Expected a real number, got %s" (tl-value->message x)))))))
 
 (defun tl--num->double (x)
   "Return the real number X as an Elisp double."
@@ -932,21 +932,21 @@ inexact zero, which is what R6RS's `real-valued?' asks."
         ((tl-fraction-p x) (/ (float (nth 1 x)) (float (nth 2 x))))
         ((tl-bigfloat-p x) (string-to-number (tl-bigfloat->string x)))
         (t (signal 'termlisp-type-error
-                   (list (format "Expected a real number, got %S" x))))))
+                   (list (format "Expected a real number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-real-part (x)
   "Return the real part of the number X."
   (cond ((tl-complex-p x) (nth 1 x))
         ((tl-num-number-p x) x)
         (t (signal 'termlisp-type-error
-                   (list (format "real-part expects a number, got %S" x))))))
+                   (list (format "real-part expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-imag-part (x)
   "Return the imaginary part of the number X."
   (cond ((tl-complex-p x) (nth 2 x))
         ((tl-num-real-p x) 0)
         (t (signal 'termlisp-type-error
-                   (list (format "imag-part expects a number, got %S" x))))))
+                   (list (format "imag-part expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl--power-of-two-radix-p (radix)
   "Return non-nil when RADIX is a power of two."
@@ -961,8 +961,8 @@ The expansion must terminate, which holds for the dyadic values of
 every IEEE double in a power-of-two radix."
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (signal 'termlisp-eval-error
-            (list (format "Radix must be an integer from 2 to 36, got %S"
-                          radix))))
+            (list (format "Radix must be an integer from 2 to 36, got %s"
+                          (tl-value->message radix)))))
   (let ((int (/ n d))
         (rem (mod n d))
         (digits nil))
@@ -1157,20 +1157,20 @@ integers and the denominator positive."
                (cons e 1)
              (cons (nth 1 e) (nth 2 e)))))
         (t (signal 'termlisp-type-error
-                   (list (format "Expected a rational number, got %S" x))))))
+                   (list (format "Expected a rational number, got %s" (tl-value->message x)))))))
 
 (defun tl--check-rational (x name)
   "Signal unless X is rational; NAME names the caller in the message."
   (unless (tl-num-rational-p x)
     (signal 'termlisp-eval-error
-            (list (format "%s expects a rational number, got %S" name x)))))
+            (list (format "%s expects a rational number, got %s" name (tl-value->message x))))))
 
 (defun tl-num-numerator (x)
   "Return the numerator of the rational number X.
 The result is inexact when X is inexact, as R6RS specifies."
   (when (and (tl-complex-p x) (not (tl--exact-zero-p (nth 2 x))))
     (signal 'termlisp-eval-error
-            (list (format "numerator expects a real number, got %S" x))))
+            (list (format "numerator expects a real number, got %s" (tl-value->message x)))))
   (let* ((x (if (tl-complex-p x) (nth 1 x) x))
          (n (car (progn (tl--check-rational x 'numerator)
                         (tl--rational-components x)))))
@@ -1181,7 +1181,7 @@ The result is inexact when X is inexact, as R6RS specifies."
 The result is inexact when X is inexact, as R6RS specifies."
   (when (and (tl-complex-p x) (not (tl--exact-zero-p (nth 2 x))))
     (signal 'termlisp-eval-error
-            (list (format "denominator expects a real number, got %S" x))))
+            (list (format "denominator expects a real number, got %s" (tl-value->message x)))))
   (let* ((x (if (tl-complex-p x) (nth 1 x) x))
          (d (cdr (progn (tl--check-rational x 'denominator)
                         (tl--rational-components x)))))
@@ -1201,7 +1201,7 @@ The result is inexact when X is inexact, as R6RS specifies."
    ((tl-bigfloat-p x) (tl-calc-pure nil (math-abs x)))
    ((numberp x) (abs x))
    (t (signal 'termlisp-type-error
-              (list (format "magnitude expects a number, got %S" x))))))
+              (list (format "magnitude expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl--negative-zero-p (x)
   "Return non-nil when X is a native double with the sign bit set.
@@ -1224,7 +1224,7 @@ printed form."
                ((< (tl--num->double x) 0) (atan 0.0 -1.0))
                (t 0)))
         (t (signal 'termlisp-type-error
-                   (list (format "angle expects a number, got %S" x))))))
+                   (list (format "angle expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl--real-sinh (x) (/ (- (exp x) (exp (- x))) 2.0))
 (defun tl--real-cosh (x) (/ (+ (exp x) (exp (- x))) 2.0))
@@ -1377,7 +1377,7 @@ complex number converts both parts."
          (tl-complex (tl-num-exact (nth 1 x))
                      (tl-num-exact (nth 2 x))))
         (t (signal 'termlisp-type-error
-                   (list (format "exact expects a number, got %S" x))))))
+                   (list (format "exact expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-inexact (x)
   "Return X as an inexact number.
@@ -1391,7 +1391,7 @@ converts both parts."
          (tl-complex (tl-num-inexact (nth 1 x))
                      (tl-num-inexact (nth 2 x))))
         (t (signal 'termlisp-type-error
-                   (list (format "inexact expects a number, got %S" x))))))
+                   (list (format "inexact expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-make-polar (mag ang)
   "Return the complex number with magnitude MAG and angle ANG.
@@ -1418,7 +1418,7 @@ value `MAG * (cos ANG + i sin ANG)' computed as IEEE doubles."
          (tl-calc-pure nil (math-neg (tl--to-calc x))))
         ((numberp x) (- x))
         (t (signal 'termlisp-type-error
-                   (list (format "Negation expects a number, got %S" x))))))
+                   (list (format "Negation expects a number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-equal-p (a b)
   "Return non-nil when A and B are numerically equal.
@@ -1427,8 +1427,8 @@ representations by value, so 1 and 1.0 are equal.  A NaN is equal to
 nothing, itself included."
   (when (or (not (tl-num-number-p a)) (not (tl-num-number-p b)))
     (signal 'termlisp-type-error
-            (list (format "Numeric equality expects numbers, got %S and %S"
-                          a b))))
+            (list (format "Numeric equality expects numbers, got %s and %s"
+                          (tl-value->message a) (tl-value->message b)))))
   (cond
    ((or (tl-complex-p a) (tl-complex-p b))
     (and (tl-num-equal-p (tl-num-real-part a) (tl-num-real-part b))
@@ -1456,7 +1456,7 @@ An inexact argument yields an inexact result, as R6RS requires."
         ((tl-fraction-p x) (tl-calc-pure nil (math-floor x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-floor x)))
         (t (signal 'termlisp-type-error
-                   (list (format "floor expects a real number, got %S" x))))))
+                   (list (format "floor expects a real number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-ceiling (x)
   "Return the smallest integer no less than X.
@@ -1467,7 +1467,7 @@ An inexact argument yields an inexact result, as R6RS requires."
         ((tl-fraction-p x) (tl-calc-pure nil (math-ceiling x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-ceiling x)))
         (t (signal 'termlisp-type-error
-                   (list (format "ceiling expects a real number, got %S" x))))))
+                   (list (format "ceiling expects a real number, got %s" (tl-value->message x)))))))
 
 (defun tl-num-truncate (x)
   "Return X truncated toward zero.
@@ -1478,7 +1478,7 @@ An inexact argument yields an inexact result, as R6RS requires."
         ((tl-fraction-p x) (tl-calc-pure nil (math-trunc x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-trunc x)))
         (t (signal 'termlisp-type-error
-                   (list (format "truncate expects a real number, got %S" x))))))
+                   (list (format "truncate expects a real number, got %s" (tl-value->message x)))))))
 
 (defun tl--round-fraction (n d)
   "Round the exact fraction N/D to the nearest integer, halves to even."
@@ -1499,7 +1499,7 @@ An inexact argument yields an inexact result, as R6RS requires."
         ((tl-fraction-p x) (tl--round-fraction (nth 1 x) (nth 2 x)))
         ((tl-bigfloat-p x) (tl-calc-pure nil (math-round x)))
         (t (signal 'termlisp-type-error
-                   (list (format "round expects a real number, got %S" x))))))
+                   (list (format "round expects a real number, got %s" (tl-value->message x)))))))
 
 (defun tl--integer-sqrt (n)
   "Return the integer square root of the non-negative integer N."
@@ -1644,13 +1644,13 @@ real answers the principal complex value."
   "Return the exact integer value of X, or signal naming NAME."
   (unless (tl-num-integer-p x)
     (signal 'termlisp-type-error
-            (list (format "%s expects an integer, got %S" name x))))
+            (list (format "%s expects an integer, got %s" name (tl-value->message x)))))
   (let ((e (tl-num-exact x)))
     (cond ((integerp e) e)
           ((tl-fraction-p e) (nth 1 e))
           (t (signal 'termlisp-type-error
-                     (list (format "%s expects an integer, got %S"
-                                   name x)))))))
+                     (list (format "%s expects an integer, got %s"
+                                   name (tl-value->message x))))))))
 
 (defun tl--simplest-rational (lo hi)
   "Return the simplest exact rational between LO and HI, inclusive."
@@ -1701,8 +1701,8 @@ R6RS returns two values; term-lisp has no multiple values, so the pair
 is returned as a `Cons' chain `(Cons ROOT (Cons REMAINDER Nil))'."
   (unless (and (tl-num-integer-p n) (tl-num-exact-p n))
     (signal 'termlisp-type-error
-            (list (format "exact-integer-sqrt expects an exact integer, got %S"
-                          n))))
+            (list (format "exact-integer-sqrt expects an exact integer, got %s"
+                          (tl-value->message n)))))
   (let* ((n (tl--integer-value n 'exact-integer-sqrt))
          (root (tl--integer-sqrt n)))
     (tl-values-to-list (list root (- n (* root root))))))
@@ -1716,8 +1716,8 @@ is returned as a `Cons' chain `(Cons ROOT (Cons REMAINDER Nil))'."
   "Render the integer N in base RADIX (2 through 36)."
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (signal 'termlisp-eval-error
-            (list (format "Radix must be an integer from 2 to 36, got %S"
-                          radix))))
+            (list (format "Radix must be an integer from 2 to 36, got %s"
+                          (tl-value->message radix)))))
   (if (zerop n)
       "0"
     (let ((neg (< n 0))
@@ -1736,29 +1736,29 @@ three-argument `number->string' requires."
   (setq radix (or radix 10))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (signal 'termlisp-eval-error
-            (list (format "Radix must be an integer from 2 to 36, got %S"
-                          radix))))
+            (list (format "Radix must be an integer from 2 to 36, got %s"
+                          (tl-value->message radix)))))
   (when precision
     (unless (and (integerp precision) (> precision 0))
       (signal 'termlisp-eval-error
-              (list (format "Precision must be a positive exact integer, got %S"
-                            precision))))
+              (list (format "Precision must be a positive exact integer, got %s"
+                            (tl-value->message precision)))))
     (unless (= radix 10)
       (signal 'termlisp-eval-error
               (list (format "A precision is specified and radix %d is not 10"
                             radix))))
     (unless (tl-num-inexact-p x)
       (signal 'termlisp-eval-error
-              (list (format "A precision is specified and %S is not inexact"
-                            x)))))
+              (list (format "A precision is specified and %s is not inexact"
+                            (tl-value->message x))))))
   (cond ((tl-complex-p x) (tl-complex->string x radix precision))
         ((tl-fraction-p x) (tl--real->string x radix precision))
         ((tl-bigfloat-p x) (tl--real->string x radix precision))
         ((integerp x) (tl--int->radix x radix))
         ((floatp x) (tl--real->string x radix precision))
         (t (signal 'termlisp-type-error
-                   (list (format "number->string expects a number, got %S"
-                                 x))))))
+                   (list (format "number->string expects a number, got %s"
+                                 (tl-value->message x)))))))
 
 (defun tl-num-string->number (s &optional radix)
   "Parse S as a number, returning `False' when it is not one.
@@ -1769,8 +1769,8 @@ defaults to ten."
   (setq radix (or radix 10))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (signal 'termlisp-eval-error
-            (list (format "Radix must be an integer from 2 to 36, got %S"
-                          radix))))
+            (list (format "Radix must be an integer from 2 to 36, got %s"
+                          (tl-value->message radix)))))
   (let ((r (termlisp--string->number s radix)))
     (if (eq r 'termlisp--not-a-number) 'False r)))
 
@@ -1789,7 +1789,7 @@ false of a string, not an error -- from an arithmetic operator."
   (let ((x (tl--tower--arg args name)))
     (unless (tl-num-number-p x)
       (signal 'termlisp-type-error
-              (list (format "%s expects a number, got %S" name x))))
+              (list (format "%s expects a number, got %s" name (tl-value->message x)))))
     x))
 
 (defun tl--tower--numbers (args name)
@@ -1798,7 +1798,7 @@ NAME names the caller in the first type error."
   (dolist (x args)
     (unless (tl-num-number-p x)
       (signal 'termlisp-type-error
-              (list (format "%s expects numbers, got %S" name x)))))
+              (list (format "%s expects numbers, got %s" name (tl-value->message x))))))
   args)
 
 (defun tl--tower--two (args name)
@@ -1839,7 +1839,7 @@ NAME names the caller."
   (let ((x (tl--tower--one args name)))
     (unless (tl-num-real-p x)
       (signal 'termlisp-type-error
-              (list (format "%s expects a real number, got %S" name x))))
+              (list (format "%s expects a real number, got %s" name (tl-value->message x)))))
     x))
 
 ;; Constructors and the existing Calc-facing names.
@@ -2111,7 +2111,7 @@ NAME names the caller."
      (cond ((not (tl-num-number-p x)) (tl-bool nil))
            ((not (tl-num-real-p x))
             (signal 'termlisp-type-error
-                    (list (format "nan? expects a real number, got %S" x))))
+                    (list (format "nan? expects a real number, got %s" (tl-value->message x)))))
            (t (tl-bool (tl--nan-p x)))))))
 (tl-register-builtin
  'infinite?
@@ -2120,7 +2120,7 @@ NAME names the caller."
      (cond ((not (tl-num-number-p x)) (tl-bool nil))
            ((not (tl-num-real-p x))
             (signal 'termlisp-type-error
-                    (list (format "infinite? expects a real number, got %S" x))))
+                    (list (format "infinite? expects a real number, got %s" (tl-value->message x)))))
            (t (tl-bool (tl--infinite-p x)))))))
 (tl-register-builtin
  'finite?
@@ -2129,7 +2129,7 @@ NAME names the caller."
      (cond ((not (tl-num-number-p x)) (tl-bool nil))
            ((not (tl-num-real-p x))
             (signal 'termlisp-type-error
-                    (list (format "finite? expects a real number, got %S" x))))
+                    (list (format "finite? expects a real number, got %s" (tl-value->message x)))))
            (t (tl-bool (not (tl--special-float-p x))))))))
 
 ;; R6RS accessors and conversions.
@@ -2206,8 +2206,8 @@ NAME names the caller."
                            (length args)))))
    (unless (stringp (nth 0 args))
      (signal 'termlisp-type-error
-             (list (format "string->number expects a string, got %S"
-                           (nth 0 args)))))
+             (list (format "string->number expects a string, got %s"
+                           (tl-value->message (nth 0 args))))))
    (tl-num-string->number (nth 0 args) (nth 1 args))))
 
 (provide 'termlisp-numeric)

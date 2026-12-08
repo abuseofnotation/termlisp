@@ -233,7 +233,8 @@ Return a store handle for the file."
   (if (or (eq v 'Nil) (tl-list-cons-p v))
       (tl-output--list-items v)
     (signal 'termlisp-type-error
-            (list (format "%s expects a list, got %S" name v)))))
+            (list (format "%s expects a list, got %s"
+                          name (tl-value->message v))))))
 
 (tl-register-builtin 'stdin
   (lambda (args)
@@ -268,7 +269,8 @@ Return a store handle for the file."
     (let ((s (car args)))
       (unless (stringp s)
         (signal 'termlisp-type-error
-                (list (format "string-length expects a String, got %S" s))))
+                (list (format "string-length expects a String, got %s"
+                              (tl-value->message s)))))
       (length s))))
 
 (tl-register-builtin 'string-ref
@@ -281,10 +283,12 @@ Return a store handle for the file."
           (index (nth 1 args)))
       (unless (stringp s)
         (signal 'termlisp-type-error
-                (list (format "string-ref expects a String, got %S" s))))
+                (list (format "string-ref expects a String, got %s"
+                              (tl-value->message s)))))
       (unless (integerp index)
         (signal 'termlisp-type-error
-                (list (format "string-ref expects an Int index, got %S" index))))
+                (list (format "string-ref expects an Int index, got %s"
+                              (tl-value->message index)))))
       (unless (and (<= 0 index) (< index (length s)))
         (signal 'termlisp-eval-error
                 (list (format "string-ref index %d out of range for a String of length %d"
@@ -302,11 +306,13 @@ Return a store handle for the file."
           (end (nth 2 args)))
       (unless (stringp s)
         (signal 'termlisp-type-error
-                (list (format "substring expects a String, got %S" s))))
+                (list (format "substring expects a String, got %s"
+                              (tl-value->message s)))))
       (unless (and (integerp start) (integerp end))
         (signal 'termlisp-type-error
-                (list (format "substring expects Int bounds, got %S and %S"
-                              start end))))
+                (list (format "substring expects Int bounds, got %s and %s"
+                              (tl-value->message start)
+                              (tl-value->message end)))))
       (unless (and (<= 0 start) (<= start end) (<= end (length s)))
         (signal 'termlisp-eval-error
                 (list (format "substring bounds %d..%d out of range for a String of length %d"
@@ -319,7 +325,8 @@ Return a store handle for the file."
     (let ((s (car args)))
       (unless (stringp s)
         (signal 'termlisp-type-error
-                (list (format "string->list expects a string, got %S" s))))
+                (list (format "string->list expects a string, got %s"
+                              (tl-value->message s)))))
       (tl-values-to-list (string-to-list s)))))
 
 (tl-register-builtin 'list->string
@@ -328,7 +335,8 @@ Return a store handle for the file."
     (mapconcat (lambda (v)
                  (unless (and (integerp v) (<= 0 v) (<= v (max-char)))
                    (signal 'termlisp-type-error
-                           (list (format "list->string expects Character codes, got %S" v))))
+                           (list (format "list->string expects Character codes, got %s"
+                                         (tl-value->message v)))))
                  (char-to-string v))
                (tl-io--cons-elements (car args) 'list->string)
                "")))
@@ -344,7 +352,8 @@ Return a store handle for the file."
     (let ((file (car args)))
       (unless (stringp file)
         (signal 'termlisp-type-error
-                (list (format "read-file expects a String, got %S" file))))
+                (list (format "read-file expects a String, got %s"
+                              (tl-value->message file)))))
       (condition-case err
           (with-temp-buffer
             (insert-file-contents (expand-file-name file))

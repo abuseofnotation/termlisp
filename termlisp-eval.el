@@ -224,7 +224,8 @@ produces.  LABEL names the callee in the no-clause error."
      (tl-make-function (gethash fv (tl-env-functions termlisp--current-env)))
      arg-thunks label))
    (t (signal 'termlisp-eval-error
-              (list (format "Not a function: %S" fv))))))
+              (list (format "Not a function: %s"
+                            (tl-value->message fv)))))))
 
 (defun tl-apply-step (fv args caller-env label)
   "Return (BODY ENV SURPLUS) to continue applying FV to ARGS, or signal.
@@ -280,6 +281,11 @@ FUNCTION is the expansion function for the raw spelling."
 (cl-defstruct (tl-splice (:constructor tl-make-splice (forms)))
   "A macro result that expands to several forms, in FORMS."
   forms)
+
+;; A splice is an expansion result that can still reach a renderer (a
+;; macro body may pass one to `print').  Name the shape; walking FORMS
+;; would print the macro's output as a host structure.
+(add-to-list 'tl-value-printers (cons #'tl-splice-p (lambda (_v) "#<splice>")))
 
 (defvar tl-expand-depth 0
   "Current nesting depth of macro expansion.
@@ -1382,9 +1388,6 @@ any cut along the way was not local, is left in `tl-dpo-last-gluing'."
                   (let ((idx (- n 1 k)))
                     (push (aref vec idx) stack)
                     (when (> idx 0) (push " " stack))))))
-             ((tl-closure-p x) (push "#<closure>" out))
-             ((tl-function-p x) (push "#<function>" out))
-             ((tl-partial-p x) (push "#<partial>" out))
              (t (push (format "%s" x) out))))))))
     (apply #'concat (nreverse out))))
 

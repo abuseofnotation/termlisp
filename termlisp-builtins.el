@@ -82,14 +82,16 @@ left alone."
   (dolist (a args)
     (unless (numberp a)
       (signal 'termlisp-type-error
-              (list (format "%s expects numbers, got %S" name a))))))
+              (list (format "%s expects numbers, got %s"
+                            name (tl-value->message a)))))))
 
 (defun tl-check-one-number (args name)
   "Signal a `termlisp-type-error' mentioning NAME unless ARGS is one number."
   (tl-check-one-arg args name)
   (unless (numberp (car args))
     (signal 'termlisp-type-error
-            (list (format "%s expects a number, got %S" name (car args))))))
+            (list (format "%s expects a number, got %s"
+                          name (tl-value->message (car args)))))))
 
 ;; Strict sequencing: builtin arguments are already forced to WHNF by the
 ;; driver (see `tl-run'), so evaluating `seq' forces A for its side effects
@@ -116,7 +118,8 @@ left alone."
     (dolist (a args)
       (unless (numberp a)
         (signal 'termlisp-type-error
-                (list (format "- expects numbers, got %S" a)))))
+                (list (format "- expects numbers, got %s"
+                              (tl-value->message a))))))
     (if (cdr args)
         (- (nth 0 args) (nth 1 args))
       (- (nth 0 args)))))
@@ -170,7 +173,8 @@ left alone."
     (dolist (a args)
       (unless (integerp a)
         (signal 'termlisp-type-error
-                (list (format "cl-gcd expects integers, got %S" a)))))
+                (list (format "cl-gcd expects integers, got %s"
+                              (tl-value->message a))))))
     (cl-gcd (nth 0 args) (nth 1 args))))
 (tl-register-builtin '^
   (lambda (args)
@@ -190,8 +194,8 @@ left alone."
     (tl-check-one-number args 'factorial)
     (unless (integerp (car args))
       (signal 'termlisp-type-error
-              (list (format "factorial expects an integer, got %S"
-                            (car args)))))
+              (list (format "factorial expects an integer, got %s"
+                            (tl-value->message (car args))))))
     (let ((n (car args))
           (acc 1))
       (while (> n 1)
@@ -308,7 +312,8 @@ List are walkable by the same code."
       (if (tl-list-cons-p v)
           (cadr v)
         (signal 'termlisp-type-error
-                (list (format "first expects a Cons, got %S" v)))))))
+                (list (format "first expects a Cons, got %s"
+                              (tl-value->message v))))))))
 
 (tl-register-builtin 'rest
   (lambda (args)
@@ -317,7 +322,8 @@ List are walkable by the same code."
       (if (tl-list-cons-p v)
           (caddr v)
         (signal 'termlisp-type-error
-                (list (format "rest expects a Cons, got %S" v)))))))
+                (list (format "rest expects a Cons, got %s"
+                              (tl-value->message v))))))))
 
 (tl-register-builtin 'empty?
   (lambda (args)
@@ -376,11 +382,13 @@ while walking."
 ;; structural printing, and `termlisp-numeric' registers the Calc
 ;; bigfloat printer in it.
 (defvar tl-value-printers nil
-  "Alist of (PREDICATE . PRINTER) rendering foreign values as strings.
+  "Alist of (PREDICATE . PRINTER) rendering a value as a string.
 Each entry maps a value predicate to a function rendering a value that
 satisfies it.  A renderer consults the alist before printing a value
 structurally, so a representation owned by another layer displays in
-its own notation.")
+its own notation, and a shape with no worth-while structural form (a
+procedure) displays as its name alone.  `termlisp-numeric' registers the
+number tower here.")
 
 (defun tl-foreign-repr (x)
   "Return the registered textual form of X, or nil when none applies.
@@ -390,6 +398,33 @@ See `tl-value-printers'."
       (when (funcall (car entry) x)
         (throw 'tl-foreign-repr (funcall (cdr entry) x))))
     nil))
+
+;; A procedure is opaque.  Printed structurally it becomes the
+;; `cl-defstruct' form, and for a closure or a pending application that
+;; form carries the body, the whole lexical environment and the argument
+;; thunks -- the world instead of the value.  Naming the shape and
+;; stopping is what both renderers now do, and what the REPL has always
+;; done for closures and partials: the alist is consulted by
+;; `tl-output--format' too, so `print' and `format "~a"' agree with
+;; `termlisp-value->string'.
+(defun tl-builtin-fn->string (v)
+  "Render the first-class builtin V as `#<primitive NAME>'."
+  (format "#<primitive %s>" (tl-builtin-fn-name v)))
+
+(add-to-list 'tl-value-printers (cons #'tl-builtin-fn-p #'tl-builtin-fn->string))
+(add-to-list 'tl-value-printers (cons #'tl-closure-p (lambda (_v) "#<closure>")))
+(add-to-list 'tl-value-printers (cons #'tl-function-p (lambda (_v) "#<function>")))
+(add-to-list 'tl-value-printers (cons #'tl-partial-p (lambda (_v) "#<partial>")))
+
+(defun tl-value->message (v)
+  "Render V the way an error message should spell it.
+`%S' is right for data: it quotes a String and shows a list's spine.  It
+would also print a procedure's body and its lexical environment, which
+is not the value, so a shape registered in `tl-value-printers' answers
+with its own notation instead."
+  (let ((v (tl-force-or-identity v)))
+    (or (tl-foreign-repr v)
+        (format "%S" v))))
 
 (defun tl-output--format (value)
   "Render VALUE the way Aldor's basic OutputType instances print."

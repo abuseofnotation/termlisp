@@ -1357,6 +1357,17 @@ shows the language's own view of a list. That `format` is the **termlisp**
 builtin, not elisp's: it takes exactly two arguments and accepts `"~a"`
 as its only format string (`termlisp-io.el:280`).
 
+Callable values are the one place where the printers agree. Both name
+the shape and stop: a closure is `#<closure>`, a pending application
+`#<partial>`, a multi-clause function `#<function>`, a first-class
+primitive `#<primitive +>`, and a macro splice `#<splice>`. Neither
+printer walks into the body, the environment or the argument thunks,
+and `print` writes the same form. Printing a procedure structurally
+would expose the whole lexical environment, which is a host object and
+not the value. Error messages spell a value through the same alist
+(`tl-value->message`), so a wrong-type error reads `got #<closure>`
+rather than the struct.
+
 ### A working order
 
 Given a program that does not do what you want:

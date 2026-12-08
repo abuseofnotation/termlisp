@@ -1778,6 +1778,42 @@ file called NAME."
 (tl-test-sub tl-app-rest-clause-exact
   "(define (resty x (:list xs)) (Pair x xs))" "(resty 1)" "(Pair 1 nil)")
 
+;;; Procedure values print by shape
+
+;; A procedure has no useful two-way view: walking it structurally would
+;; print the body, the lexical environment and the argument thunks.  Both
+;; renderers consult `tl-value-printers', so the REPL and `format "~a"'
+;; and `print' all name the shape and stop.
+
+(tl-test-eval tl-print-primitive-repl
+              "(seq 1 +)" "#<primitive +>")
+(tl-test-eval tl-print-primitive-format
+              "(format \"~a\" +)" "#<primitive +>")
+(tl-test-eval tl-print-closure-format
+              "(format \"~a\" (lambda (x) x))" "#<closure>")
+(tl-test-eval tl-print-partial-format
+              "(format \"~a\" ((lambda (x y) x) 1))" "#<partial>")
+(tl-test-eval tl-print-splice-format
+              "(format \"~a\" (splice (list 1 2)))" "#<splice>")
+(tl-test-reject tl-print-error-message-is-opaque
+                "(string-length (lambda (x) x))"
+                "got #<closure>")
+(tl-test-reject tl-print-arithmetic-error-is-opaque
+                "(+ 1 (lambda (x) x))"
+                "got #<closure>")
+
+(ert-deftest tl-print-procedure-writes-only-the-shape ()
+  "`print' writes the shape, not the body or the environment."
+  (let ((env (termlisp-load-prelude (termlisp-make-env)))
+        (out (generate-new-buffer " *tl-print*")))
+    (unwind-protect
+        (progn
+          (let ((standard-output out))
+            (termlisp-eval "(print (lambda (x) x))" env))
+          (should (equal (with-current-buffer out (buffer-string))
+                         "#<closure>\n")))
+      (kill-buffer out))))
+
 ;;; Lambda parameters are patterns
 
 ;; A lambda reads its parameters exactly as a define reads its clause
