@@ -1439,6 +1439,29 @@ nothing about the builtin:
 table are read by different layers, and keeping them separate lets a host
 override one without the other.
 
+### What a primitive answers
+
+A primitive answers data: an Int, a Character code, a String, a symbol, or
+a structure built from them. It never answers a function. Functions are
+values the surface language builds — a closure carries parameter
+patterns, a body and a term environment — so constructing one in elisp
+would put semantics somewhere the reader and the typechecker cannot see.
+When a primitive has to yield a function, the prelude wraps it in
+term-lisp:
+
+```lisp
+(define (io-read-file path) (lambda (w) (Pair (read-file path) w)))
+```
+
+`read-file` is the primitive and answers a String; the lambda is written
+where the language can see it. `tl-call-builtin` enforces the data half
+of the rule at every primitive call: a host function in the answer is
+reported by the primitive's name there, instead of surfacing later as
+`Not a function` with its captured environment printed. Values the
+language made — a closure passed through `seq`, a first-class builtin —
+are ordinary data and pass untouched. The test suite pins both the check
+and the absence of closure construction in the primitive libraries.
+
 ### Rewrite rules
 
 Two constructors, both building a `tl-grule`:

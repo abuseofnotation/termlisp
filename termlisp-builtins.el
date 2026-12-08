@@ -37,8 +37,40 @@ Lets a bare builtin (e.g. `+' in `(foldl + 0 xs)') be passed as a value."
     (tl-make-builtin-fn name)))
 
 (defun tl-register-builtin (name fn)
-  "Register builtin NAME implemented by FN."
+  "Register builtin NAME implemented by FN.
+FN is applied to a list of already forced arguments and answers data:
+an Int, a Character, a String, a symbol, or a structure built from
+them.  A primitive never answers a function.  Functions are values the
+surface language builds, so a primitive that must yield one leaves that
+construction to the prelude, which writes it as term-lisp.  The data
+half of this contract is checked at the call site by
+`tl-call-builtin'."
   (puthash name fn tl-builtins))
+
+(defun tl-builtin-name (fn)
+  "Return the name FN is registered under in `tl-builtins', or nil."
+  (catch 'tl-builtin-name
+    (maphash (lambda (name value)
+               (when (eq value fn)
+                 (throw 'tl-builtin-name name)))
+             tl-builtins)
+    nil))
+
+(defun tl-call-builtin (fn args)
+  "Apply primitive FN to the already forced ARGS and return the answer.
+A primitive answers data (see `tl-register-builtin'), so a host function
+in its answer is a library bug: no reader can write that value, no
+scheme describes it, and printing it would expose the host environment.
+Report it here, naming the primitive, rather than letting the later
+application fail with `Not a function'.  A language closure passed
+through unchanged -- `seq' may answer one -- is an ordinary value and is
+left alone."
+  (let ((value (funcall fn args)))
+    (when (and (functionp value) (not (symbolp value)))
+      (signal 'termlisp-eval-error
+              (list (format "%s returned a host function; primitives answer data, the prelude builds functions"
+                            (or (tl-builtin-name fn) "a builtin")))))
+    value))
 
 (defun tl-bool (b) (if b 'True 'False))
 

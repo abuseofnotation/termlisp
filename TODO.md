@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1081/1081.
+- `make test` — the full ERT suite, currently 1084/1084.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -107,6 +107,16 @@ dependency; it has been removed from the build and the user-facing docs.
   `list->string` round trips through `string->list`, the IO action
   returns the file contents when run, and a missing file reports
   `read-file:` rather than a host error.
+- **L2 — primitives answer data.**  `tl-call-builtin` rejects a host
+  function in a primitive's answer and names the primitive, so the one
+  leak this stage found (`read-file` returning a lambda) cannot recur
+  silently.  Language closures that a primitive passes through, such as
+  `seq`'s second argument, stay valid values.  A source test keeps the
+  primitive libraries (`termlisp-builtins.el`, `termlisp-io.el`) free of
+  closure construction: a primitive that must yield a function leaves
+  that to the prelude, where the reader and the typechecker see it.
+  Acceptance: the fence reports the rogue builtin by name, pass-through
+  is unchanged, and the primitive sources build no closures.
 
 ### Stage 4: front-end substrate
 
