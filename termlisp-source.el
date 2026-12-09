@@ -76,11 +76,17 @@ FILE may be nil.  LINE is 1-based and COLUMN is 0-based."
   (file nil :documentation "File name reported in errors, or nil.")
   (index 0 :documentation "Index of the next character to read.")
   (line 1 :documentation "1-based line of the next character.")
-  (column 0 :documentation "0-based column of the next character."))
+  (column 0 :documentation "0-based column of the next character.")
+  (line-origins nil
+                :documentation "Vector of (FILE . LINE) for each line, or nil.
+A preprocessor that splices included files together sets this so a
+position still reports the file and line the text came from."))
 
-(defun tl-source-from-string (string &optional file)
-  "Return a scanner over STRING, reporting errors against FILE."
-  (tl-source--make :string string :file file))
+(defun tl-source-from-string (string &optional file line-origins)
+  "Return a scanner over STRING, reporting errors against FILE.
+LINE-ORIGINS, when non-nil, is a vector of (FILE . LINE) pairs that
+overrides the reported position for each line of STRING."
+  (tl-source--make :string string :file file :line-origins line-origins))
 
 (defun tl-source-from-file (file)
   "Return a scanner over the contents of FILE."
@@ -94,9 +100,18 @@ FILE may be nil.  LINE is 1-based and COLUMN is 0-based."
 
 (defun tl-source-point (source)
   "Return SOURCE's current position as (FILE LINE COLUMN)."
-  (tl-source-position (tl-source-file source)
-                      (tl-source-line source)
-                      (tl-source-column source)))
+  (let* ((origins (tl-source-line-origins source))
+         (line (tl-source-line source))
+         (origin (and origins
+                      (>= line 1)
+                      (<= line (length origins))
+                      (aref origins (1- line)))))
+    (if origin
+        (tl-source-position (car origin) (cdr origin)
+                            (tl-source-column source))
+      (tl-source-position (tl-source-file source)
+                          line
+                          (tl-source-column source)))))
 
 (defun tl-source-point-string (source)
   "Return SOURCE's current position as `FILE:LINE:COLUMN'."
@@ -132,11 +147,18 @@ the end.  Advancing stops at the end rather than signalling."
       (unless (tl-source-eof-p source)
         (setq char (aref (tl-source-string source) (tl-source-index source)))
         (cl-incf (tl-source-index source))
-        (if (eq char ?\n)
-            (progn
-              (cl-incf (tl-source-line source))
-              (setf (tl-source-column source) 0))
-          (cl-incf (tl-source-column source)))))
+        (cond
+         ((eq char ?\n)
+          (cl-incf (tl-source-line source))
+          (setf (tl-source-column source) 0))
+         ((eq char ?\t)
+          ;; Tabs advance to the next multiple of eight, as the Aldor
+          ;; scanner does; indentation then means the same thing with
+          ;; tabs and with spaces.
+          (setf (tl-source-column source)
+                (+ (tl-source-column source)
+                   (- 8 (% (tl-source-column source) 8)))))
+         (t (cl-incf (tl-source-column source))))))
     char))
 
 (defun tl-source-match (source text)

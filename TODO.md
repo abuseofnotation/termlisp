@@ -184,6 +184,97 @@ changing the lowering path.
   the lowering still consumes `-Fabn` because it reads inferred syme
   types, so the two cannot be joined until type inference is available
   in the parser.
+- **P2 — includer and pile layout.**  `termlisp-aldor-prep.el` mirrors
+  `include.c`: `#include`, `#reinclude`, `#includeDir`, the
+  `#if`/`#elseif`/`#else`/`#endif` family, `#assert`/`#unassert` and
+  `#line`, with a per-line `(FILE LINE)` origin map so a spliced line
+  still reports the file it came from.  `#pile` and `#endpile` survive
+  as marker tokens.  `termlisp-aldor-linear.el` mirrors `linear.c`: it
+  groups tokens into lines, builds the two-dimensional line tree, and
+  replaces indentation with `#settab`/`#backset`/`#backtab`, including
+  a pile that runs to end of file and braces that suspend piling.
+  `tl-aldor-parse--prepare-tokens` applies the reference semicolon
+  fixups around `}` before parsing.  Acceptance: conditionals,
+  assertions, `#line`, include-once/`#reinclude`, `#includeDir`, pile
+  markers, sibling and nested layout, a pile body, a missing
+  `#endpile`, and line breaks inside braces are tested; every one of
+  the 88 files in `aldor/lib/aldor/src` parses.
+
+  Broader-corpus hardening (still P2): escaped reserved words as
+  declarations (`_or`), a bare `with`/`add` type, prefix relations and
+  additives (`is(T)`, `-$R(x)`), bare qualified operators (`<$T`), a
+  label and its statement on one pile line (`@L72 if ...`), `_` at the
+  end of a line, and very long piles all parse.  The 1190 files under
+  `aldor/lib` now give 1178 parses and 12 failures; those twelve are
+  the deliberate scanner/layout error fixtures (tutorial sessions 1--4,
+  `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that also fail the
+  reference `aldor -Fap`.
+
+## Plan: compiling the Aldor source tree
+
+The parse stage now accepts all 88 files of the initial corpus, but the
+`aldor -Fap` trees still differ because the reference output is emitted
+after `macEx` (macro expansion) and the later `abNormal` pass.  Three
+tracks separate the parse stage from compiling the tree; A is the pass
+just landed, B and C are open.  Each numbered item is an acceptance
+criterion.
+
+### A. Text and layout (implemented)
+
+1. The includer selects branches from `#assert` properties, expands
+   includes once, honours `#reinclude`, resolves `#includeDir` relative
+   to the including file, and applies `#line` without losing origins.
+2. The lineariser reproduces `linear.c` for same-indent siblings,
+   deeper nesting, dedents, `#pile` to end of file, nested piles and
+   braces.
+3. Tokens carry the source file, line and tab-expanded column through
+   both passes.
+4. `tl-aldor-parse-file` parses every file in `aldor/lib/aldor/src`
+   without an error.
+5. Across the wider `aldor/lib` tree, 1178 of 1190 files parse; the 12
+   failures are the scanner/layout error fixtures that the reference
+   `aldor -Fap` also rejects.  Prefix operators, bare qualified
+   operators, pile labels that share a line with their statement, `_`
+   line continuations and long sibling chains are covered by tests.
+
+### B. Macro expansion and `abNormal` parity
+
+1. `macro { e0; e1 }` splits into one `Macro` node per item;
+   `macro a == b` becomes `MDefine`, `macro f(a) == b` becomes
+   `MLambda`, and `macro (e where d)` lifts the `where`, as
+   `abnMacro` does.
+2. `==>` and `+->` macro definitions expand at every use site with
+   argument substitution and no variable capture, including recursive
+   and nested macro definitions.
+3. Macros reachable through an included header (the `aldor.as` `rep`,
+   `per`, `Integer`/`Float` and tracing stubs) and through an imported
+   library expand to the same tree as the reference.
+4. `tl-aldor-parse-sexpr` equals `aldor -Fap` for all 88 corpus files,
+   and the corpus harness reports the first difference with file, line
+   and the two subterms.
+5. A regression test pins macro splitting, `MDefine`/`MLambda`, a
+   parameterized macro, a nested `where`, and a macro that expands to a
+   block.
+
+### C. Binding, inference and native lowering
+
+1. A scope pass binds every `Id` to a syme with exporter and original
+   links, resolving `import from`, qualified `D.op` and parameterized
+   domains; an unresolved name is reported with its position, never
+   interned silently.
+2. Type inference fills the `Declare`, `Apply` and arrow annotations
+   the lowering reads, for the subset the corpus uses; a construct
+   outside that subset is refused by name with a position.
+3. The parser produces the `tl-abn` struct (`tree`, `symes`, `sefos`)
+   directly, so `tl-aldor-lower` consumes a locally parsed file with no
+   `-Fabn` temporary.
+4. `tl-aldor-compile-file` runs prep, lex, layout, parse, scope,
+   infer, lower and emit in process; the `aldor -Fabn` shell-out stays
+   as an explicit fallback.
+5. A corpus target parses and lowers all 88 files, reports every
+   refused file by stage and position without aborting the run, and
+   byte-compiles the files it accepts; `make test` and `make compile`
+   stay green.
 
 ### Stage 3: Aldor front end (A1--A6)
 

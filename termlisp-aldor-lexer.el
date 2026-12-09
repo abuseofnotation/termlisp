@@ -27,16 +27,24 @@
 (require 'cl-lib)
 (require 'termlisp-base)
 (require 'termlisp-source)
+(require 'termlisp-aldor-prep)
+
+(defvar tl-aldor-lexer--line-start nil
+  "Non-nil when the next token starts a new logical line.
+A `_' at the end of a line escapes the newline, so the token after it
+continues the current line and this flag stays nil.")
 
 ;;; Tokens
 
 (cl-defstruct (tl-aldor-token (:constructor tl-aldor-token--make)
                               (:copier nil))
   "One lexical token of Aldor source."
-  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op' or `eof'.")
+  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op', `sys' or `eof'.")
   (text "" :documentation "The token spelling; a string token holds its decoded contents.")
   (start nil :documentation "Source position of the token's first character.")
-  (end nil :documentation "Source position just past the token's last character."))
+  (end nil :documentation "Source position just past the token's last character.")
+  (line-start nil
+              :documentation "Non-nil when an unescaped newline precedes the token."))
 
 (defconst tl-aldor-lexer--keywords
   '("add" "always" "and" "assert" "break" "but" "by" "case" "catch"
@@ -94,10 +102,25 @@ first match, so a multi-character spelling must precede its prefixes.")
 
 ;;; Whitespace and comments
 
+(defun tl-aldor-lexer--directive-word (source)
+  "Return the directive word on SOURCE's current line, or nil.
+SOURCE must be at the `#' that starts the line."
+  (let* ((string (tl-source-string source))
+         (start (tl-source-index source))
+         (end (or (string-search "\n" string start) (length string)))
+         (line (substring string start end)))
+    (when (string-match "\\`#\\([A-Za-z_]+\\)" line)
+      (match-string 1 line))))
+
+(defun tl-aldor-lexer--pile-directive-p (source)
+  "Return non-nil when SOURCE is at a `#pile' or `#endpile' line."
+  (and (eq (tl-source-peek source) ?#)
+       (zerop (tl-source-column source))
+       (member (tl-aldor-lexer--directive-word source) '("pile" "endpile"))))
+
 (defun tl-aldor-lexer--directive-line (source)
   "Consume a system-command line at SOURCE and return its first word.
-Pile mode changes indentation into block structure, which this lexer
-does not implement, so `#pile' and `#endpile' are refused here."
+`#pile' and `#endpile' are not consumed here; they become tokens."
   (let ((start (tl-source-index source))
         (end (tl-source-index source)))
     (while (and (not (tl-source-eof-p source))
@@ -106,21 +129,50 @@ does not implement, so `#pile' and `#endpile' are refused here."
       (setq end (tl-source-index source)))
     (when (and (not (tl-source-eof-p source))
                (eq (tl-source-peek source) ?\n))
-      (tl-source-advance source))
+      (tl-source-advance source)
+      (setq tl-aldor-lexer--line-start t))
     (let* ((text (tl-source-slice source start end))
            (word (car (split-string text "[ \t]+" t))))
-      (when (member word '("#pile" "#endpile"))
-        (tl-source-error source "%s is not supported yet" word))
       word)))
 
+(defun tl-aldor-lexer--pile-token (source)
+  "Consume the pile directive at SOURCE and return its `sys' token."
+  (let ((start (tl-source-point source))
+        (begin (tl-source-index source)))
+    (while (and (not (tl-source-eof-p source))
+                (not (eq (tl-source-peek source) ?\n)))
+      (tl-source-advance source))
+    (when (and (not (tl-source-eof-p source))
+               (eq (tl-source-peek source) ?\n))
+      (tl-source-advance source)
+      (setq tl-aldor-lexer--line-start t))
+    (let* ((text (string-trim
+                  (tl-source-slice source begin (tl-source-index source))))
+           (word (car (split-string text "[ \t\n]+" t))))
+      (tl-aldor-token--make :kind 'sys :text word :start start
+                            :end (tl-source-point source)))))
+
+(defun tl-aldor-lexer--space-p (char)
+  "Return non-nil when CHAR is whitespace."
+  (memq char '(?\s ?\t ?\n ?\r ?\f)))
+
 (defun tl-aldor-lexer--skip-space (source)
-  "Advance SOURCE past whitespace, comments and include directives."
+  "Advance SOURCE past whitespace, comments and non-pile directives."
   (let ((done nil))
     (while (not done)
       (let ((char (tl-source-peek source)))
         (cond
          ((null char) (setq done t))
-         ((memq char '(?\s ?\t ?\n ?\r ?\f)) (tl-source-advance source))
+         ((tl-aldor-lexer--space-p char)
+          (when (eq char ?\n)
+            (setq tl-aldor-lexer--line-start t))
+          (tl-source-advance source))
+         ((and (eq char ?_)
+               (or (null (tl-source-peek source 1))
+                   (tl-aldor-lexer--space-p (tl-source-peek source 1))))
+          (tl-source-advance source)
+          (while (tl-aldor-lexer--space-p (tl-source-peek source))
+            (tl-source-advance source)))
          ((and (eq char ?-) (eq (tl-source-peek source 1) ?-))
           (while (and (not (tl-source-eof-p source))
                       (not (eq (tl-source-peek source) ?\n)))
@@ -130,7 +182,9 @@ does not implement, so `#pile' and `#endpile' are refused here."
                       (not (eq (tl-source-peek source) ?\n)))
             (tl-source-advance source)))
          ((and (eq char ?#) (zerop (tl-source-column source)))
-          (tl-aldor-lexer--directive-line source))
+          (if (tl-aldor-lexer--pile-directive-p source)
+              (setq done t)
+            (tl-aldor-lexer--directive-line source)))
          (t (setq done t)))))))
 
 ;;; Token scanners
@@ -146,9 +200,16 @@ does not implement, so `#pile' and `#endpile' are refused here."
          ((null char) (setq done t))
          ((eq char ?_)
           (tl-source-advance source)
-          (setq escaped t)
-          (let ((next (tl-source-peek source)))
-            (when next
+          (if (or (null (tl-source-peek source))
+                  (tl-aldor-lexer--space-p (tl-source-peek source)))
+              ;; An escaped newline continues the line but ends the
+              ;; word: the next token starts after the skipped space.
+              (progn
+                (while (tl-aldor-lexer--space-p (tl-source-peek source))
+                  (tl-source-advance source))
+                (setq done t))
+            (setq escaped t)
+            (let ((next (tl-source-peek source)))
               (push next chars)
               (tl-source-advance source))))
          ((tl-aldor-lexer--word-char-p char)
@@ -219,6 +280,8 @@ does not implement, so `#pile' and `#endpile' are refused here."
           (setq done t))
          ((eq char ?_)
           (tl-source-advance source)
+          (while (tl-aldor-lexer--space-p (tl-source-peek source))
+            (tl-source-advance source))
           (let ((next (tl-source-peek source)))
             (when next
               (push next chars)
@@ -264,31 +327,39 @@ value token, the next `.5' is a selection and an integer, not a float."
   "Return the next token of SOURCE and advance past it.
 PREVIOUS is the last token read, used to resolve a leading-dot float."
   (tl-aldor-lexer--skip-space source)
-  (let ((start (tl-source-point source)))
-    (cond
-     ((tl-source-eof-p source)
-      (tl-aldor-token--make :kind 'eof :text "" :start start :end start))
-     ((or (tl-aldor-lexer--word-start-p (tl-source-peek source))
-          (and (eq (tl-source-peek source) ?_)
-               (tl-aldor-lexer--word-char-p (tl-source-peek source 1))))
-      (tl-aldor-lexer--word source start))
-     ((tl-aldor-lexer--digit-p (tl-source-peek source))
-      (tl-aldor-lexer--number source start))
-     ((and (eq (tl-source-peek source) ?.)
-           (tl-aldor-lexer--digit-p (tl-source-peek source 1))
-           (tl-aldor-lexer--leading-dot-float-p previous))
-      (tl-aldor-lexer--number source start))
-     ((eq (tl-source-peek source) ?\")
-      (tl-aldor-lexer--string source start))
-     (t (tl-aldor-lexer--operator source start)))))
+  (let ((start (tl-source-point source))
+        (line-start tl-aldor-lexer--line-start))
+    (setq tl-aldor-lexer--line-start nil)
+    (let ((token (cond
+                ((tl-source-eof-p source)
+                 (tl-aldor-token--make :kind 'eof :text ""
+                                       :start (tl-source-point source)
+                                       :end (tl-source-point source)))
+                ((tl-aldor-lexer--pile-directive-p source)
+                 (tl-aldor-lexer--pile-token source))
+                ((or (tl-aldor-lexer--word-start-p (tl-source-peek source))
+                     (and (eq (tl-source-peek source) ?_)
+                          (not (null (tl-source-peek source 1)))
+                          (not (tl-aldor-lexer--space-p
+                                (tl-source-peek source 1)))))
+                 (tl-aldor-lexer--word source start))
+                ((tl-aldor-lexer--digit-p (tl-source-peek source))
+                 (tl-aldor-lexer--number source start))
+                ((and (eq (tl-source-peek source) ?.)
+                      (tl-aldor-lexer--digit-p (tl-source-peek source 1))
+                      (tl-aldor-lexer--leading-dot-float-p previous))
+                 (tl-aldor-lexer--number source start))
+                ((eq (tl-source-peek source) ?\")
+                 (tl-aldor-lexer--string source start))
+                (t (tl-aldor-lexer--operator source start)))))
+      (setf (tl-aldor-token-line-start token) line-start)
+      token)))
 
 ;;; Entry points
 
-(defun tl-aldor-tokenize (string &optional file)
-  "Tokenize STRING as Aldor source, reporting positions against FILE.
-Return a vector of tokens whose last element is an `eof' token."
-  (let ((source (tl-source-from-string string file))
-        (tokens nil)
+(defun tl-aldor-lexer--tokenize-source (source)
+  "Tokenize the scanner SOURCE and return a vector ending in `eof'."
+  (let ((tokens nil)
         (previous nil))
     (let ((token (tl-aldor-lexer--token source previous)))
       (push token tokens)
@@ -298,13 +369,33 @@ Return a vector of tokens whose last element is an `eof' token."
         (push token tokens)))
     (vconcat (nreverse tokens))))
 
-(defun tl-aldor-tokenize-file (file)
-  "Tokenize the Aldor source in FILE."
-  (tl-aldor-tokenize
-   (with-temp-buffer
-     (insert-file-contents file)
-     (buffer-string))
-   file))
+(defun tl-aldor-tokenize (string &optional file)
+  "Tokenize STRING as Aldor source, reporting positions against FILE.
+Return a vector of tokens whose last element is an `eof' token."
+  (tl-aldor-lexer--tokenize-source (tl-source-from-string string file)))
+
+(defun tl-aldor-tokenize-lines (lines)
+  "Tokenize LINES, a vector of (TEXT FILE LINE) triples.
+The lines are joined so positions still name the file and line each
+line came from."
+  (let ((parts nil)
+        (origins nil))
+    (dotimes (index (length lines))
+      (let* ((line (aref lines index))
+             (text (nth 0 line)))
+        (push text parts)
+        (push (cons (nth 1 line) (nth 2 line)) origins)))
+    (let ((source (tl-source-from-string
+                   (mapconcat #'identity (nreverse parts) "\n")
+                   (and (> (length lines) 0) (nth 1 (aref lines 0)))
+                   (vconcat (nreverse origins)))))
+      (tl-aldor-lexer--tokenize-source source))))
+
+(defun tl-aldor-tokenize-file (file &optional include-dirs asserts)
+  "Tokenize the Aldor source in FILE after preprocessing.
+INCLUDE-DIRS and ASSERTS are passed to `tl-aldor-preprocess-file'."
+  (tl-aldor-tokenize-lines
+   (tl-aldor-preprocess-file file include-dirs asserts)))
 
 (provide 'termlisp-aldor-lexer)
 ;;; termlisp-aldor-lexer.el ends here

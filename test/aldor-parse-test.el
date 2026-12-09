@@ -166,7 +166,9 @@ name `/\\'."
                    (id "b" ("<t>" 2 0) ("<t>" 2 1)))))
   (should (equal (tl-aldor-parse-test--tokens "#include \"x\"\ny")
                  '((id "y" ("<t>" 2 0) ("<t>" 2 1)))))
-  (should-error (tl-aldor-tokenize "#pile") :type 'termlisp-parse-error))
+  ;; The pile markers survive as system tokens for the lineariser.
+  (should (equal (tl-aldor-parse-test--tokens "#pile")
+                 '((sys "#pile" ("<t>" 1 0) ("<t>" 1 5))))))
 
 (ert-deftest tl-aldor-lexer-longest-operator ()
   "A multi-character operator wins over its prefix."
@@ -261,6 +263,38 @@ name `/\\'."
                           (PretendTo (RestrictTo (CoerceTo a Integer) B)
                                      C)))))
 
+(ert-deftest tl-aldor-parse-prefix-operators ()
+  "A relation or additive operator with an operand is a prefix application.
+A qualified operator with no operand stays a bare name, as in `<$T'."
+  (should (equal (tl-aldor-parse-test--sexpr "x: Boolean == is(T)")
+                 '(Define (Declare x Boolean) (Apply is T))))
+  (should (equal (tl-aldor-parse-test--sexpr "x: T == -$R(1$R)")
+                 '(Define (Declare x T)
+                          (Apply (Qualify - R) (Qualify \1 R)))))
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == f(<$T)")
+                 '(Define (Declare x Integer) (Apply f (Qualify < T))))))
+
+(ert-deftest tl-aldor-parse-pile-label-statement ()
+  "A label and its statement may share a pile line."
+  (should (equal (tl-aldor-parse-test--sexpr
+                  "#pile\n@L1    if p then goto L2\n       x := 1\n@L2    x := 2\n")
+                 '(Sequence (Label L1 (If (Test p) (Goto L2) nil))
+                            (Assign x \1)
+                            (Label L2 (Assign x (LitInteger "2")))))))
+
+(ert-deftest tl-aldor-parse-pile-escaped-newline ()
+  "A trailing `_' joins the next source line to the current token line."
+  (should (equal (tl-aldor-parse-test--sexpr
+                  "#pile\nx: Integer == [1,_\n2]\n")
+                 '(Define (Declare x Integer)
+                          (Apply bracket \1 (LitInteger "2"))))))
+
+(ert-deftest tl-aldor-parse-escaped-keyword-name ()
+  "`_or' is an identifier that spells a reserved word."
+  (should (equal (tl-aldor-parse-test--sexpr "#pile\n_or(a: %): % == 0\n")
+                 '(Define (Declare or (Apply -> (Declare a %) %))
+                          (Lambda (Comma (Declare a %)) % (Label or \0))))))
+
 ;;; Oracle against the reference parser
 
 (defconst tl-aldor-parse-test--sources
@@ -284,7 +318,16 @@ name `/\\'."
     "aa: Integer == a.b.c;\nbb: Integer == a - b - c;\n"
     "cc: Integer == a ** b ** c;\n"
     "dd: Boolean == not (a = b) and p;\n"
-    "ee: Integer == a::Integer @ B pretend C;\n"))
+    "ee: Integer == a::Integer @ B pretend C;\n"
+    "#pile\nf(): Integer == 1\ng(): Integer == 2\n"
+    "#pile\nD: with\n    a: Integer\n    b: String\n== add\n    a: Integer == 1\n    b: String == \"x\"\n"
+    "#pile\nf(): () ==\n    x := 1\n    y := 2\n    x + y\n"
+    "sa: Boolean == is(T);\nsb: T == extree(-$R(1$R))$R;\n"
+    "sc: Integer == sort!(a, <$T);\nsd: (with, with) -> Boolean;\n"
+    "se(T: with): Boolean == is(T) has g(T);\n"
+    "#pile\n@L1    if p then goto L2\n       x := 1\n@L2    x := 2\n"
+    "#pile\nx: Integer == [1,_\n2]\n"
+    "#pile\n_or(a: %): % == 0\n"))
 
 (ert-deftest tl-aldor-parse-matches-aldor-fap ()
   "Every fixture parses to the tree `aldor -Fap' writes."

@@ -1685,18 +1685,31 @@ The pipeline is
     --tl-aldor-lower--> termlisp IR --tl-emit-program--> Lisp forms
 ```
 
-A built-in lexical and grammatical front end now covers the parse stage
-that `aldor -Fap` performs: `termlisp-aldor-lexer.el` scans positioned
-tokens and `termlisp-aldor-parse.el` builds the same unannotated tree
-(accessible as an s-expression through `tl-aldor-parse-sexpr`).  It
+A built-in front end now covers the text, lexical and grammatical stages
+that precede `aldor -Fap` output.  `termlisp-aldor-prep.el` mirrors the
+includer: it expands `#include`, `#reinclude` and `#includeDir`, selects
+`#if`/`#elseif`/`#else` branches from `#assert` properties, applies
+`#line`, and keeps a per-line file and line origin for diagnostics.
+`termlisp-aldor-lexer.el` scans positioned tokens, and
+`termlisp-aldor-linear.el` replaces the indentation of `#pile` sections
+with the same `#settab`/`#backset`/`#backtab` markers as `linear.c`.
+`termlisp-aldor-parse.el` then builds the same unannotated tree
+(accessible as an s-expression through `tl-aldor-parse-sexpr`) and
 applies the compiler's normalisations directly — a definition becomes a
 `Declare` plus nested labelled `Lambda`s, a domain-valued body wraps its
-type in `(With TYPE ())`, and an `Exit` below a non-sequence node is
-wrapped in a singleton `Sequence`.  The lowering still takes the
-`-Fabn` route because it reads inferred syme types, which the parse
-stage does not carry; the parser therefore replaces the grammar but not
-yet the type-inference step, and the two trees are kept honest by an
-oracle test against `aldor -Fap`.
+type in `(With TYPE ())`, an `Exit` below a non-sequence node is
+wrapped in a singleton `Sequence`, and a `Qualify` of an application
+moves onto its head.  Prefix operators (`is(T)`, `-$R(x)`) and bare
+qualified operators (`<$T`) are distinguished by whether an operand
+follows.  Every file in `aldor/lib/aldor/src` parses, and 1178 of the
+1190 files under `aldor/lib` do; the twelve that do not are scanner and
+layout error fixtures that the reference compiler also rejects.
+
+The lowering still takes the `-Fabn` route because it reads inferred
+syme types, which the parse stage does not carry.  The parser therefore
+replaces the grammar but not yet macro expansion or the type-inference
+step; the oracle test compares against `aldor -Fap` on macro-free
+fixtures, and `TODO.md` records the remaining macro and inference work.
 
 The one-call entry point is the autoloaded
 
@@ -1829,7 +1842,9 @@ termlisp-dpo.el         ; Double-Pushout rewriting, simulated via SPO
 termlisp-case.el        ; compiled-pattern dispatch
 termlisp-nbe.el         ; normalization by evaluation
 termlisp-abn.el         ; Aldor ABN reader
+termlisp-aldor-prep.el  ; Aldor includer and conditional pass
 termlisp-aldor-lexer.el ; Aldor source tokenizer
+termlisp-aldor-linear.el ; Aldor pile layout
 termlisp-aldor-parse.el ; Aldor recursive-descent parser
 termlisp-aldor.el       ; Aldor -> termlisp lowering
 termlisp-emit.el        ; termlisp IR -> Emacs Lisp

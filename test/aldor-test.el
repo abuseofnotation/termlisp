@@ -11,6 +11,7 @@
 ;; line.  `LOAD_PATH' already carries `-L test'.
 (require 'test-support)
 (require 'aldor-parse-test)
+(require 'aldor-prep-test)
 (require 'source-test)
 (require 'layering-test)
 (require 'macro-test)

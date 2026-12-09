@@ -33,6 +33,7 @@
 (require 'termlisp-source)
 (require 'termlisp-abn)
 (require 'termlisp-aldor-lexer)
+(require 'termlisp-aldor-linear)
 
 ;;; Parser state
 
@@ -146,6 +147,18 @@ FORMAT-STRING and ARGS are passed to `format'."
     (tl-aldor-parse--error parser "expected `%s', got `%s'" text
                            (tl-aldor-parse--text parser))))
 
+(defun tl-aldor-parse--at-sys-p (parser text &optional offset)
+  "Return non-nil when PARSER's token OFFSET is the marker TEXT."
+  (and (eq (tl-aldor-parse--kind parser offset) 'sys)
+       (equal (tl-aldor-parse--text parser offset) text)))
+
+(defun tl-aldor-parse--expect-sys (parser text)
+  "Consume the layout marker TEXT from PARSER or signal an error."
+  (if (tl-aldor-parse--at-sys-p parser text)
+      (tl-aldor-parse--advance parser)
+    (tl-aldor-parse--error parser "expected `%s', got `%s'" text
+                           (tl-aldor-parse--text parser))))
+
 ;;; Token classification
 
 (defun tl-aldor-parse--atom-start-p (parser &optional offset)
@@ -161,10 +174,15 @@ FORMAT-STRING and ARGS are passed to `format'."
     (and (eq kind 'op)
          (member (tl-aldor-parse--text parser offset) '("(" "[" "'")))))
 
+(defun tl-aldor-parse--at-block-p (parser &optional offset)
+  "Return non-nil when PARSER's token OFFSET opens a block."
+  (or (tl-aldor-parse--at-op-p parser "{" offset)
+      (tl-aldor-parse--at-sys-p parser "#settab" offset)))
+
 (defun tl-aldor-parse--block-enclosure-start-p (parser &optional offset)
   "Return non-nil when PARSER's token OFFSET opens an enclosure or block."
   (or (tl-aldor-parse--enclosure-start-p parser offset)
-      (tl-aldor-parse--at-op-p parser "{" offset)))
+      (tl-aldor-parse--at-block-p parser offset)))
 
 (defun tl-aldor-parse--starts-expression-p (parser &optional offset)
   "Return non-nil when PARSER's token OFFSET can start an expression."
@@ -176,6 +194,46 @@ FORMAT-STRING and ARGS are passed to `format'."
   "Return non-nil when PARSER's token OFFSET starts a right atom."
   (or (tl-aldor-parse--atom-start-p parser offset)
       (tl-aldor-parse--at-kw-p parser "not" offset)))
+
+(defun tl-aldor-parse--skip-molecule (parser offset)
+  "Return the offset just past the Molecule at OFFSET, or nil.
+A Molecule is an atom or an enclosure; this is a lookahead used to
+decide whether an operator is a prefix or a bare name."
+  (cond
+   ((tl-aldor-parse--atom-start-p parser offset) (1+ offset))
+   ((tl-aldor-parse--enclosure-start-p parser offset)
+    (let ((stack nil)
+          (index offset)
+          (done nil))
+      (while (and (not done)
+                  (not (eq (tl-aldor-parse--kind parser index) 'eof)))
+        (let ((text (tl-aldor-parse--text parser index)))
+          (cond
+           ((member text '("(" "[" "'"))
+            (push (cond ((equal text "(") ")")
+                        ((equal text "[") "]")
+                        (t "'"))
+                  stack))
+           ((member text '(")" "]" "'"))
+            (when (and stack (equal text (car stack)))
+              (pop stack)
+              (when (null stack) (setq done t))))))
+        (setq index (1+ index)))
+      (and done index)))
+   (t nil)))
+
+(defun tl-aldor-parse--prefix-operand-p (parser)
+  "Return non-nil when the operator at PARSER has an operand.
+The operator may be qualified, as in `-$R(x)'; the qualifier is
+skipped before deciding.  `<$T' alone is a bare (qualified) name."
+  (let ((offset 1)
+        (ok t))
+    (while (and ok (tl-aldor-parse--at-op-p parser "$" offset))
+      (let ((next (tl-aldor-parse--skip-molecule parser (1+ offset))))
+        (if next
+            (setq offset next)
+          (setq ok nil))))
+    (and ok (tl-aldor-parse--starts-expression-p parser offset))))
 
 (defun tl-aldor-parse--member-op-p (parser texts &optional offset)
   "Return non-nil when PARSER's token OFFSET is an operator in TEXTS."
@@ -279,13 +337,32 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
           ((null (cdr items)) (car items))
           (t (apply #'tl-aldor-parse--node 'Sequence items)))))
 
+(defun tl-aldor-parse--starts-labeled-p (parser &optional offset)
+  "Return non-nil when PARSER's token OFFSET can start a Labeled item."
+  (or (tl-aldor-parse--at-op-p parser "@" offset)
+      (tl-aldor-parse--member-kw-p parser
+                                   tl-aldor-parse--declaration-keywords
+                                   offset)
+      (tl-aldor-parse--at-kw-p parser "with" offset)
+      (tl-aldor-parse--at-kw-p parser "add" offset)
+      (tl-aldor-parse--at-kw-p parser "if" offset)
+      (tl-aldor-parse--member-kw-p parser tl-aldor-parse--flow-keywords offset)
+      (tl-aldor-parse--member-kw-p parser tl-aldor-parse--iterator-keywords offset)
+      (tl-aldor-parse--starts-expression-p parser offset)
+      (tl-aldor-parse--at-op-p parser "{" offset)
+      (tl-aldor-parse--at-sys-p parser "#settab" offset)))
+
 (defun tl-aldor-parse--labeled (parser)
   "Parse one Labeled item from PARSER."
   (cond
    ((tl-aldor-parse--at-op-p parser "@")
     (tl-aldor-parse--advance parser)
     (let ((atom (tl-aldor-parse--atom parser)))
-      (tl-aldor-parse--node 'Label atom (tl-aldor-parse--labeled parser))))
+      (tl-aldor-parse--node
+       'Label atom
+       (if (tl-aldor-parse--starts-labeled-p parser)
+           (tl-aldor-parse--labeled parser)
+         (tl-aldor-parse--node 'Nothing)))))
    ((tl-aldor-parse--member-kw-p parser tl-aldor-parse--declaration-keywords)
     (tl-aldor-parse--declaration parser))
    (t (tl-aldor-parse--comma parser))))
@@ -311,7 +388,7 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
 
 (defun tl-aldor-parse--sig (parser)
   "Parse a Sig (a binding or a block) from PARSER."
-  (if (tl-aldor-parse--at-op-p parser "{")
+  (if (tl-aldor-parse--at-block-p parser)
       (tl-aldor-parse--block parser)
     (tl-aldor-parse--comma parser)))
 
@@ -706,9 +783,29 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 
 ;;; Infixed expressions and declarations
 
+(defun tl-aldor-parse--op-qual-tail (parser)
+  "Parse an OpQualTail from PARSER."
+  (let ((node (tl-aldor-parse--molecule parser)))
+    (if (tl-aldor-parse--at-op-p parser "$")
+        (progn
+          (tl-aldor-parse--advance parser)
+          (tl-aldor-parse--node 'Qualify node
+                                (tl-aldor-parse--op-qual-tail parser)))
+      node)))
+
+(defun tl-aldor-parse--operator (parser)
+  "Consume an operator name from PARSER, including a `$' qualification."
+  (let ((op (tl-aldor-parse--name parser)))
+    (if (tl-aldor-parse--at-op-p parser "$")
+        (progn
+          (tl-aldor-parse--advance parser)
+          (tl-aldor-parse--node 'Qualify op
+                                (tl-aldor-parse--op-qual-tail parser)))
+      op)))
+
 (defun tl-aldor-parse--infixed (parser)
   "Parse an Infixed expression from PARSER."
-  (if (tl-aldor-parse--at-op-p parser "{")
+  (if (tl-aldor-parse--at-block-p parser)
       (tl-aldor-parse--block parser)
     (let ((node (tl-aldor-parse--infixed-expr parser)))
       (cond
@@ -723,12 +820,12 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 (defun tl-aldor-parse--infixed-expr (parser)
   "Parse an InfixedExpr from PARSER."
   (if (and (tl-aldor-parse--operator-name-p parser)
-           (not (and (tl-aldor-parse--member-op-p
-                      parser (append tl-aldor-parse--plus-ops
-                                     tl-aldor-parse--relation-ops))
-                     (tl-aldor-parse--starts-expression-p parser 1))))
+           (not (and (or (tl-aldor-parse--member-op-p
+                          parser tl-aldor-parse--plus-ops)
+                         (tl-aldor-parse--relation-p parser))
+                     (tl-aldor-parse--prefix-operand-p parser))))
       (tl-aldor-parse--coercion-suffix
-       parser (tl-aldor-parse--name parser))
+       parser (tl-aldor-parse--operator parser))
     (tl-aldor-parse--e3 parser)))
 
 (defun tl-aldor-parse--coercion-suffix (parser node)
@@ -774,7 +871,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
                      'Or (tl-aldor-parse--test lhs)
                      (tl-aldor-parse--test (tl-aldor-parse--e4 parser)))))
          ((tl-aldor-parse--member-op-p parser tl-aldor-parse--lattice-ops)
-          (let ((op (tl-aldor-parse--name parser)))
+          (let ((op (tl-aldor-parse--operator parser)))
             (setq lhs (tl-aldor-parse--apply op
                                              (list lhs (tl-aldor-parse--e4 parser))))))
          (t (setq done t))))
@@ -782,9 +879,8 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 
 (defun tl-aldor-parse--e4 (parser)
   "Parse an E4 expression from PARSER."
-  (let ((lhs (if (tl-aldor-parse--member-op-p
-                  parser tl-aldor-parse--relation-ops)
-                 (let ((op (tl-aldor-parse--name parser)))
+  (let ((lhs (if (tl-aldor-parse--relation-p parser)
+                 (let ((op (tl-aldor-parse--operator parser)))
                    (tl-aldor-parse--apply op (list (tl-aldor-parse--e5 parser))))
                (tl-aldor-parse--e5 parser))))
     (let ((done nil))
@@ -793,8 +889,8 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
          ((tl-aldor-parse--at-kw-p parser "has")
           (tl-aldor-parse--advance parser)
           (setq lhs (tl-aldor-parse--node 'Has lhs (tl-aldor-parse--e5 parser))))
-         ((tl-aldor-parse--member-op-p parser tl-aldor-parse--relation-ops)
-          (let ((op (tl-aldor-parse--name parser)))
+         ((tl-aldor-parse--relation-p parser)
+          (let ((op (tl-aldor-parse--operator parser)))
             (setq lhs (tl-aldor-parse--apply op
                                              (list lhs (tl-aldor-parse--e5 parser))))))
          (t (setq done t))))
@@ -807,8 +903,10 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
       (while (not done)
         (if (or (tl-aldor-parse--at-op-p parser "..")
                 (tl-aldor-parse--at-kw-p parser "by"))
-            (let ((op (tl-aldor-parse--name parser)))
-              (if (tl-aldor-parse--starts-expression-p parser)
+            (let ((op (tl-aldor-parse--operator parser)))
+              (if (or (tl-aldor-parse--starts-expression-p parser)
+                      (tl-aldor-parse--member-op-p parser
+                                                   tl-aldor-parse--plus-ops))
                   (setq lhs (tl-aldor-parse--apply
                              op (list lhs (tl-aldor-parse--e6 parser))))
                 (setq lhs (tl-aldor-parse--apply op (list lhs)))))
@@ -818,13 +916,13 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 (defun tl-aldor-parse--e6 (parser)
   "Parse an E6 expression from PARSER."
   (let ((lhs (if (tl-aldor-parse--member-op-p parser tl-aldor-parse--plus-ops)
-                 (let ((op (tl-aldor-parse--name parser)))
+                 (let ((op (tl-aldor-parse--operator parser)))
                    (tl-aldor-parse--apply op (list (tl-aldor-parse--e7 parser))))
                (tl-aldor-parse--e7 parser))))
     (let ((done nil))
       (while (not done)
         (if (tl-aldor-parse--member-op-p parser tl-aldor-parse--plus-ops)
-            (let ((op (tl-aldor-parse--name parser)))
+            (let ((op (tl-aldor-parse--operator parser)))
               (setq lhs (tl-aldor-parse--apply
                          op (list lhs (tl-aldor-parse--e7 parser)))))
           (setq done t)))
@@ -834,7 +932,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
   "Parse an E7 expression from PARSER."
   (let ((lhs (tl-aldor-parse--e8 parser)))
     (while (tl-aldor-parse--member-kw-p parser tl-aldor-parse--quotient-ops)
-      (let ((op (tl-aldor-parse--name parser)))
+      (let ((op (tl-aldor-parse--operator parser)))
         (setq lhs (tl-aldor-parse--apply op
                                          (list lhs (tl-aldor-parse--e8 parser))))))
     lhs))
@@ -843,7 +941,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
   "Parse an E8 expression from PARSER."
   (let ((lhs (tl-aldor-parse--e9 parser)))
     (while (tl-aldor-parse--member-op-p parser tl-aldor-parse--times-ops)
-      (let ((op (tl-aldor-parse--name parser)))
+      (let ((op (tl-aldor-parse--operator parser)))
         (setq lhs (tl-aldor-parse--apply op
                                          (list lhs (tl-aldor-parse--e9 parser))))))
     lhs))
@@ -852,7 +950,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
   "Parse an E9 expression from PARSER."
   (let ((lhs (tl-aldor-parse--e11-e12 parser)))
     (if (tl-aldor-parse--member-op-p parser tl-aldor-parse--power-ops)
-        (let ((op (tl-aldor-parse--name parser)))
+        (let ((op (tl-aldor-parse--operator parser)))
           (tl-aldor-parse--apply op (list lhs (tl-aldor-parse--e9 parser))))
       lhs)))
 
@@ -881,7 +979,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
   "Parse an E12 expression from PARSER."
   (let ((lhs (tl-aldor-parse--e13 parser)))
     (if (tl-aldor-parse--member-op-p parser tl-aldor-parse--arrow-ops)
-        (let ((op (tl-aldor-parse--name parser)))
+        (let ((op (tl-aldor-parse--operator parser)))
           (tl-aldor-parse--apply op (list lhs (tl-aldor-parse--e12 parser))))
       lhs)))
 
@@ -907,9 +1005,11 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
   "Parse an E14 expression from PARSER."
   (let ((lhs (cond
               ((tl-aldor-parse--at-kw-p parser "with")
+               (tl-aldor-parse--advance parser)
                (tl-aldor-parse--node 'With (tl-aldor-parse--node 'Nothing)
                                      (tl-aldor-parse--decl-molecule parser)))
               ((tl-aldor-parse--at-kw-p parser "add")
+               (tl-aldor-parse--advance parser)
                (tl-aldor-parse--node 'Add (tl-aldor-parse--node 'Nothing)
                                      (tl-aldor-parse--decl-molecule parser)))
               (t (tl-aldor-parse--application parser)))))
@@ -935,7 +1035,7 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 (defun tl-aldor-parse--decl-molecule (parser)
   "Parse a DeclMolecule from PARSER."
   (cond
-   ((tl-aldor-parse--at-op-p parser "{") (tl-aldor-parse--block parser))
+   ((tl-aldor-parse--at-block-p parser) (tl-aldor-parse--block parser))
    ((tl-aldor-parse--starts-expression-p parser) (tl-aldor-parse--application parser))
    (t (tl-aldor-parse--node 'Nothing))))
 
@@ -1032,12 +1132,12 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 (defun tl-aldor-parse--block-molecule (parser)
   "Parse a BlockMolecule from PARSER."
   (cond
-   ((tl-aldor-parse--at-op-p parser "{") (tl-aldor-parse--block parser))
+   ((tl-aldor-parse--at-block-p parser) (tl-aldor-parse--block parser))
    (t (tl-aldor-parse--molecule parser))))
 
 (defun tl-aldor-parse--block-enclosure (parser)
   "Parse a BlockEnclosure from PARSER."
-  (if (tl-aldor-parse--at-op-p parser "{")
+  (if (tl-aldor-parse--at-block-p parser)
       (tl-aldor-parse--block parser)
     (tl-aldor-parse--enclosure parser)))
 
@@ -1118,14 +1218,140 @@ When PACKED is non-nil the lambda is a packed `+->*' lambda."
 
 ;;; Blocks
 
+(defun tl-aldor-parse--pile-item (parser)
+  "Parse one semicolon-separated expression of a pile from PARSER.
+The item ends at a `#backset', a `#backtab' or the end of input."
+  (let ((items nil)
+        (done nil))
+    (while (not done)
+      (cond
+       ((or (tl-aldor-parse--at-sys-p parser "#backset")
+            (tl-aldor-parse--at-sys-p parser "#backtab")
+            (tl-aldor-parse--eof-p parser))
+        (setq done t))
+       (t
+        (push (tl-aldor-parse--labeled parser) items)
+        (if (tl-aldor-parse--at-op-p parser ";")
+            (tl-aldor-parse--advance parser)
+          (setq done t)))))
+    (setq items (nreverse items))
+    (cond ((null items) (tl-aldor-parse--node 'Nothing))
+          ((null (cdr items)) (car items))
+          (t (apply #'tl-aldor-parse--node 'Sequence items)))))
+
+(defun tl-aldor-parse--pile-block (parser)
+  "Parse a `#settab' ... `#backtab' block from PARSER."
+  (tl-aldor-parse--expect-sys parser "#settab")
+  (let ((items nil)
+        (done nil))
+    (while (not done)
+      (cond
+       ((tl-aldor-parse--at-sys-p parser "#backtab") (setq done t))
+       ((tl-aldor-parse--eof-p parser)
+        (tl-aldor-parse--error parser "unterminated pile"))
+       (t
+        (push (tl-aldor-parse--pile-item parser) items)
+        (cond
+         ((tl-aldor-parse--at-sys-p parser "#backset")
+          (tl-aldor-parse--advance parser))
+         ((tl-aldor-parse--at-sys-p parser "#backtab"))
+         (t
+          (tl-aldor-parse--error
+           parser "expected `#backset' or `#backtab', got `%s'"
+           (tl-aldor-parse--text parser)))))))
+    (tl-aldor-parse--expect-sys parser "#backtab")
+    (setq items (nreverse items))
+    (cond ((null items) (tl-aldor-parse--node 'Sequence))
+          ((null (cdr items)) (car items))
+          (t (apply #'tl-aldor-parse--node 'Sequence items)))))
+
 (defun tl-aldor-parse--block (parser)
-  "Parse a braced block from PARSER."
-  (tl-aldor-parse--expect-op parser "{")
-  (let ((node (tl-aldor-parse--labeled-sequence parser "}" t)))
-    (tl-aldor-parse--expect-op parser "}")
-    node))
+  "Parse a braced or piled block from PARSER."
+  (cond
+   ((tl-aldor-parse--at-op-p parser "{")
+    (tl-aldor-parse--advance parser)
+    (let ((node (tl-aldor-parse--labeled-sequence parser "}" t)))
+      (tl-aldor-parse--expect-op parser "}")
+      node))
+   ((tl-aldor-parse--at-sys-p parser "#settab")
+    (tl-aldor-parse--pile-block parser))
+   (t
+    (tl-aldor-parse--error parser "expected a block, got `%s'"
+                           (tl-aldor-parse--text parser)))))
 
 ;;; Normalisation and the public entry points
+
+(defconst tl-aldor-parse--followers
+  '("and" "always" "but" "catch" "else" "finally" "from" "in" "of" "or"
+    "pretend" "then" "to" "where" "," "$" ":=" ":" ":*" "::" "." "=="
+    "==>" "+->" "+->*")
+  "Tokens that cannot start a new statement.
+They mirror the follower flag of the reference token table; a `;`
+inserted after `}` is deleted when one of these follows it.")
+
+(defconst tl-aldor-parse--closers '("]" "}" ")" "|]" "|}" "|)")
+  "Closing tokens that cannot start a new statement.")
+
+(defconst tl-aldor-parse--layout-markers
+  '("#settab" "#backset" "#backtab")
+  "Spellings of the pile layout markers.")
+
+(defun tl-aldor-parse--op-token-p (token text)
+  "Return non-nil when TOKEN is the operator TEXT."
+  (and (eq (tl-aldor-token-kind token) 'op)
+       (equal (tl-aldor-token-text token) text)))
+
+(defun tl-aldor-parse--semicolon (like)
+  "Return a synthetic semicolon token placed like LIKE."
+  (tl-aldor-token--make :kind 'op :text ";"
+                        :start (tl-aldor-token-end like)
+                        :end (tl-aldor-token-end like)))
+
+(defun tl-aldor-parse--follower-p (token)
+  "Return non-nil when TOKEN is a keyword or operator that follows.
+An escaped identifier such as `_or' spells a reserved word but is an
+`id' token, so it may still begin a statement."
+  (and (memq (tl-aldor-token-kind token) '(kw op))
+       (member (tl-aldor-token-text token) tl-aldor-parse--followers)))
+
+(defun tl-aldor-parse--non-starter-p (token)
+  "Return non-nil when TOKEN cannot begin a statement."
+  (or (tl-aldor-parse--follower-p token)
+      (and (eq (tl-aldor-token-kind token) 'op)
+           (member (tl-aldor-token-text token) tl-aldor-parse--closers))
+      (memq (tl-aldor-token-kind token) '(eof))))
+
+(defun tl-aldor-parse--prepare-tokens (tokens)
+  "Apply the reference lineariser's semicolon fixups to TOKENS.
+A `;' is inserted after every `}', then a `;' whose successor cannot
+start a statement is removed."
+  (let ((with-semicolons nil)
+        (length (length tokens)))
+    (dotimes (index length)
+      (let ((token (aref tokens index)))
+        (push token with-semicolons)
+        (when (tl-aldor-parse--op-token-p token "}")
+          (let ((next (and (< (1+ index) length) (aref tokens (1+ index)))))
+            (unless (and next (tl-aldor-parse--op-token-p next ";"))
+              (push (tl-aldor-parse--semicolon token) with-semicolons))))))
+    (setq with-semicolons (nreverse with-semicolons))
+    (let ((result nil)
+          (rest with-semicolons))
+      (while rest
+        (let ((token (car rest)))
+          (if (and (tl-aldor-parse--op-token-p token ";")
+                   (tl-aldor-parse--non-starter-p (or (cadr rest) token)))
+              (setq rest (cdr rest))
+            (push token result)
+            (setq rest (cdr rest)))))
+      (vconcat (nreverse result)))))
+
+(defun tl-aldor-parse--layout (tokens)
+  "Return TOKENS after pile layout and semicolon fixups.
+`#pile' sections become block markers; a stream without them keeps its
+tokens and only gains the semicolons the reference lineariser inserts
+after `}'."
+  (tl-aldor-parse--prepare-tokens (tl-aldor-apply-layout tokens)))
 
 (defun tl-aldor-parse--normalize (node)
   "Normalise NODE by wrapping Exit children in singleton sequences.
@@ -1141,13 +1367,23 @@ This mirrors the `abn0Parts' traversal of the reference compiler."
                                (if (tl-abn-node-p arg 'Exit)
                                    (tl-aldor-parse--node 'Sequence arg)
                                  arg))
-                             args))))
-        (cons tag args)))))
+                             args)))
+             (node (cons tag args)))
+        ;; `abnQualify': [Qualify [Apply f [...]] T] becomes
+        ;; [Apply [Qualify f T] [...]].
+        (if (and (eq tag 'Qualify)
+                 (tl-abn-node-p (nth 1 node) 'Apply))
+            (let ((what (nth 1 node))
+                  (origin (nth 2 node)))
+              (apply #'tl-aldor-parse--node 'Apply
+                     (cons (tl-aldor-parse--node 'Qualify (nth 1 what) origin)
+                           (nthcdr 2 what))))
+          node)))))
 
 (defun tl-aldor-parse-string (string &optional file)
   "Parse STRING as an Aldor program, reporting errors against FILE.
 Return the annotated ABN tree."
-  (let* ((tokens (tl-aldor-tokenize string file))
+  (let* ((tokens (tl-aldor-parse--layout (tl-aldor-tokenize string file)))
          (parser (tl-aldor-parser--make :tokens tokens))
          (node (tl-aldor-parse--labeled-sequence parser nil t)))
     (unless (tl-aldor-parse--eof-p parser)
@@ -1155,13 +1391,17 @@ Return the annotated ABN tree."
                              (tl-aldor-parse--text parser)))
     (tl-aldor-parse--normalize node)))
 
-(defun tl-aldor-parse-file (file)
-  "Parse the Aldor source in FILE and return the annotated ABN tree."
-  (tl-aldor-parse-string
-   (with-temp-buffer
-     (insert-file-contents file)
-     (buffer-string))
-   file))
+(defun tl-aldor-parse-file (file &optional include-dirs asserts)
+  "Parse the Aldor source in FILE and return the annotated ABN tree.
+INCLUDE-DIRS and ASSERTS are passed to `tl-aldor-preprocess-file'."
+  (let* ((tokens (tl-aldor-parse--layout
+                  (tl-aldor-tokenize-file file include-dirs asserts)))
+         (parser (tl-aldor-parser--make :tokens tokens))
+         (node (tl-aldor-parse--labeled-sequence parser nil t)))
+    (unless (tl-aldor-parse--eof-p parser)
+      (tl-aldor-parse--error parser "unexpected `%s' after the program"
+                             (tl-aldor-parse--text parser)))
+    (tl-aldor-parse--normalize node)))
 
 (defun tl-aldor-parse-sexpr (node)
   "Return NODE in the unannotated s-expression shape `aldor -Fap' writes.

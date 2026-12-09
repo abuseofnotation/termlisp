@@ -20,7 +20,8 @@
 ;;   classes     resolve, elaborate
 ;;   runtime     eval, load
 ;;   term graph  graph, graph-unify, case
-;;   Aldor       abn, aldor-lexer, aldor-parse, emit, aldor, io
+;;   Aldor       abn, aldor-prep, aldor-lexer, aldor-linear, aldor-parse,
+;;               emit, aldor, io
 ;;
 ;; The typical compilations pipeline is
 ;;
@@ -75,7 +76,9 @@
 ;;; Aldor front end
 
 (require 'termlisp-abn)
+(require 'termlisp-aldor-prep)
 (require 'termlisp-aldor-lexer)
+(require 'termlisp-aldor-linear)
 (require 'termlisp-aldor-parse)
 (require 'termlisp-emit)
 (require 'termlisp-verify)
