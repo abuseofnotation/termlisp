@@ -33,14 +33,37 @@ Defined in termlisp-eval.el.")
 (cl-defstruct (tl-partial (:constructor tl-make-partial (fv args)))
   fv args)
 
+(defvar tl-identity-value-predicates
+  (list #'tl-closure-p #'tl-function-p #'tl-partial-p)
+  "Predicates for values compared by identity rather than structurally.
+A procedure has no printable shape to compare: its body, its lexical
+environment and its argument thunks are not the value.  Two closures
+are therefore equal only when they are the same object, while data --
+including a cons that happens to hold a closure -- still compares
+structurally.  Each file that defines a procedure representation adds
+its predicate here, the way `tl-value-printers' collects shapes.")
+
+(defun tl-identity-value-p (v)
+  "Return non-nil when V is a procedure compared by identity."
+  (catch 'tl-identity-value
+    (dolist (predicate tl-identity-value-predicates)
+      (when (funcall predicate v)
+        (throw 'tl-identity-value t)))
+    nil))
+
 (defun tl-value-equal (a b force)
-  "Compare runtime values A and B structurally, forcing thunks with FORCE."
+  "Compare runtime values A and B structurally, forcing thunks with FORCE.
+Data compares by structure, but a procedure (see
+`tl-identity-value-predicates') compares by identity: two distinct
+closures are not equal even when their bodies look alike."
   (let ((work (list (cons a b))) (ok t))
     (while (and work ok)
       (let* ((pair (pop work))
              (x (funcall force (car pair)))
              (y (funcall force (cdr pair))))
         (cond
+         ((or (tl-identity-value-p x) (tl-identity-value-p y))
+          (unless (eq x y) (setq ok nil)))
          ((and (consp x) (consp y))
           (push (cons (car x) (car y)) work)
           (push (cons (cdr x) (cdr y)) work))

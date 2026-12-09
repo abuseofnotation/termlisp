@@ -1368,6 +1368,14 @@ not the value. Error messages spell a value through the same alist
 (`tl-value->message`), so a wrong-type error reads `got #<closure>`
 rather than the struct.
 
+`eq` follows the same boundary. Data compares structurally, down to its
+leaves; a procedure compares by identity, so two distinct closures are
+not equal even when their bodies look alike, while a bound closure is
+equal to itself. A first-class primitive is a singleton, so `(eq + +)`
+holds and `(eq + -)` does not. This keeps equality from reading a
+closure's body and lexical environment, which is the same host object
+printing refuses to expose.
+
 ### A working order
 
 Given a program that does not do what you want:

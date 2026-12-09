@@ -1814,6 +1814,31 @@ file called NAME."
                          "#<closure>\n")))
       (kill-buffer out))))
 
+;;; Procedure equality is identity
+
+;; Structural equality would decide `(eq (lambda (x) x) (lambda (x) x))'
+;; by comparing bodies and lexical environments, and a data cons holding
+;; a closure would leak the same way.  A procedure compares by identity;
+;; data still compares by structure.  A primitive is the one procedure
+;; with a canonical object, so `(eq + +)' stays true.
+
+(tl-test-eval tl-eq-closures-are-distinct
+              "(eq (lambda (x) x) (lambda (x) x))" "False")
+(tl-test-eval tl-eq-closure-is-itself
+              "(let ((f (lambda (x) x))) (eq f f))" "True")
+(tl-test-eval tl-eq-primitive-is-singleton
+              "(eq + +)" "True")
+(tl-test-eval tl-eq-primitives-differ
+              "(eq + -)" "False")
+(tl-test-eval tl-neq-closures-are-distinct
+              "(neq (lambda (x) x) (lambda (x) x))" "True")
+(tl-test-eval tl-eq-cons-holding-closure-is-distinct
+              "(eq (Pair 1 (lambda (x) x)) (Pair 1 (lambda (x) x)))" "False")
+(tl-test-sub tl-eq-named-function-is-itself
+             "(define (f x) x)" "(eq f f)" "True")
+(tl-test-sub tl-eq-named-functions-differ
+             "(define (f x) x) (define (g x) x)" "(eq f g)" "False")
+
 ;;; Lambda parameters are patterns
 
 ;; A lambda reads its parameters exactly as a define reads its clause

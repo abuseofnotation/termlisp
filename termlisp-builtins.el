@@ -27,6 +27,16 @@
 Lets a bare builtin (e.g. `+' in `(foldl + 0 xs)') be passed as a value."
   name)
 
+;; A primitive is a singleton even though a bare name resolves to a fresh
+;; wrapper on each mention: the cache gives every name one object, which
+;; is what identity equality (see `tl-identity-value-predicates') needs.
+(defvar tl-builtin-fn-cache (make-hash-table :test #'eq)
+  "One `tl-builtin-fn' object per builtin name.")
+
+;; A callable primitive is a procedure, so it compares by identity.  The
+;; cache above makes `(eq + +)' true without a special case here.
+(add-to-list 'tl-identity-value-predicates #'tl-builtin-fn-p)
+
 (defun tl-builtin-p (name)
   "Return non-nil if NAME is a builtin."
   (gethash name tl-builtins))
@@ -34,7 +44,8 @@ Lets a bare builtin (e.g. `+' in `(foldl + 0 xs)') be passed as a value."
 (defun tl-resolve-value (name)
   "If NAME is a builtin, return its `tl-builtin-fn' wrapper, else nil."
   (when (tl-builtin-p name)
-    (tl-make-builtin-fn name)))
+    (or (gethash name tl-builtin-fn-cache)
+        (puthash name (tl-make-builtin-fn name) tl-builtin-fn-cache))))
 
 (defun tl-register-builtin (name fn)
   "Register builtin NAME implemented by FN.
@@ -45,6 +56,7 @@ surface language builds, so a primitive that must yield one leaves that
 construction to the prelude, which writes it as term-lisp.  The data
 half of this contract is checked at the call site by
 `tl-call-builtin'."
+  (remhash name tl-builtin-fn-cache)
   (puthash name fn tl-builtins))
 
 (defun tl-builtin-name (fn)

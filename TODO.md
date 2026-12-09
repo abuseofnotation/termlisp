@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1092/1092.
+- `make test` — the full ERT suite, currently 1100/1100.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -129,6 +129,15 @@ dependency; it has been removed from the build and the user-facing docs.
   `format` and `print` agree on every shape, `print` of a closure writes
   only `#<closure>`, and the two wrong-type errors on a closure name the
   shape.
+- **L4 — procedure equality is identity.**  `tl-value-equal` keeps
+  comparing data structurally, but every procedure representation
+  registers in `tl-identity-value-predicates` and compares with `eq`
+  instead of walking its body and environment.  A bare builtin resolves
+  through a cache, so a primitive is a singleton: `(eq + +)` holds while
+  `(eq + -)` does not, and `(lambda (x) x)` mentioned twice is two
+  closures.  Acceptance: distinct lambdas, a data cons holding distinct
+  lambdas, and two differently named functions are unequal; a bound
+  closure equals itself; the primitive cases hold both ways.
 
 ### Stage 4: front-end substrate
 

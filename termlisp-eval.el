@@ -286,6 +286,7 @@ FUNCTION is the expansion function for the raw spelling."
 ;; macro body may pass one to `print').  Name the shape; walking FORMS
 ;; would print the macro's output as a host structure.
 (add-to-list 'tl-value-printers (cons #'tl-splice-p (lambda (_v) "#<splice>")))
+(add-to-list 'tl-identity-value-predicates #'tl-splice-p)
 
 (defvar tl-expand-depth 0
   "Current nesting depth of macro expansion.
