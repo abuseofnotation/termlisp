@@ -10,7 +10,7 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1100/1100.
+- `make test` — the full ERT suite, currently 1115/1115.
 - `make compile` — 0 byte-compile warnings.  Every library file also
   byte-compiles clean when it is compiled alone in a fresh Emacs, which is
   the condition native compilation meets.
@@ -157,6 +157,33 @@ the prerequisite for replacing that step.
   across newlines, skipping, slicing, end of input, positioned errors,
   file-aware reader errors and ABN constructor shapes are tested; the
   existing readers still report `LINE:COLUMN`.
+
+### Stage 5: source parser (P1)
+
+The compiler is still invoked as `aldor -Fabn`.  This stage adds the
+lexical and grammatical half of a replacement front end without
+changing the lowering path.
+
+- **P1 — Aldor lexer and recursive-descent parser.**
+  `termlisp-aldor-lexer.el` turns source into positioned tokens on the
+  existing `tl-source` cursor, including `_` escapes, the `0`/`1`
+  identifier rule, radix/float/exponent numbers, the scanner's
+  leading-dot float state, comments and `#include` skipping.
+  `termlisp-aldor-parse.el` ports the grammar layers E3--E15,
+  juxtaposition, declarations, blocks and data-flow statements, and
+  applies the `abNormal` rewrites inline: definitions become a
+  `Declare` plus nested labelled `Lambda`s, bare arguments gain an
+  empty `Declare`, a domain-valued body wraps its type in `(With TYPE
+  ())`, and `Exit` children of non-sequence nodes are wrapped in a
+  singleton `Sequence`.  `tl-aldor-parse-sexpr` erases positions and
+  returns the unannotated shape `aldor -Fap` writes.
+  Acceptance: token kinds/text/spans, the escape and number rules, the
+  normalisation shapes, and an oracle test that compiles every fixture
+  with `aldor -Fap` and compares the trees are tested (the oracle skips
+  when the toolchain is absent).  The parser targets the `-Fap` stage;
+  the lowering still consumes `-Fabn` because it reads inferred syme
+  types, so the two cannot be joined until type inference is available
+  in the parser.
 
 ### Stage 3: Aldor front end (A1--A6)
 

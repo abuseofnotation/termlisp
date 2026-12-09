@@ -1685,6 +1685,19 @@ The pipeline is
     --tl-aldor-lower--> termlisp IR --tl-emit-program--> Lisp forms
 ```
 
+A built-in lexical and grammatical front end now covers the parse stage
+that `aldor -Fap` performs: `termlisp-aldor-lexer.el` scans positioned
+tokens and `termlisp-aldor-parse.el` builds the same unannotated tree
+(accessible as an s-expression through `tl-aldor-parse-sexpr`).  It
+applies the compiler's normalisations directly — a definition becomes a
+`Declare` plus nested labelled `Lambda`s, a domain-valued body wraps its
+type in `(With TYPE ())`, and an `Exit` below a non-sequence node is
+wrapped in a singleton `Sequence`.  The lowering still takes the
+`-Fabn` route because it reads inferred syme types, which the parse
+stage does not carry; the parser therefore replaces the grammar but not
+yet the type-inference step, and the two trees are kept honest by an
+oracle test against `aldor -Fap`.
+
 The one-call entry point is the autoloaded
 
 ```elisp
@@ -1816,6 +1829,8 @@ termlisp-dpo.el         ; Double-Pushout rewriting, simulated via SPO
 termlisp-case.el        ; compiled-pattern dispatch
 termlisp-nbe.el         ; normalization by evaluation
 termlisp-abn.el         ; Aldor ABN reader
+termlisp-aldor-lexer.el ; Aldor source tokenizer
+termlisp-aldor-parse.el ; Aldor recursive-descent parser
 termlisp-aldor.el       ; Aldor -> termlisp lowering
 termlisp-emit.el        ; termlisp IR -> Emacs Lisp
 termlisp-io.el          ; State-monad I/O runtime
