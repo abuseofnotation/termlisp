@@ -127,12 +127,16 @@ name `/\\'."
                    (kw "else" ("<t>" 1 8) ("<t>" 1 12))))))
 
 (ert-deftest tl-aldor-lexer-escape-char ()
-  "`_' escapes the next character in identifiers and strings."
-  (should (equal (tl-aldor-parse-test--tokens "_if if a_b \"a_b\"")
-                 '((id "if" ("<t>" 1 0) ("<t>" 1 3))
-                   (kw "if" ("<t>" 1 4) ("<t>" 1 6))
-                   (id "ab" ("<t>" 1 7) ("<t>" 1 10))
-                   (string "ab" ("<t>" 1 11) ("<t>" 1 16))))))
+  "`_' escapes the next character in identifiers and strings.
+An escaped token starts at the escape character itself, as the
+reference scanner reports it."
+  (should (equal (tl-aldor-parse-test--tokens "(_if) if a_b \"a_b\"")
+                 '((op "(" ("<t>" 1 0) ("<t>" 1 1))
+                   (id "if" ("<t>" 1 1) ("<t>" 1 4))
+                   (op ")" ("<t>" 1 4) ("<t>" 1 5))
+                   (kw "if" ("<t>" 1 6) ("<t>" 1 8))
+                   (id "ab" ("<t>" 1 9) ("<t>" 1 12))
+                   (string "ab" ("<t>" 1 13) ("<t>" 1 18))))))
 
 (ert-deftest tl-aldor-lexer-numbers ()
   "`0' and `1' are identifiers; radix, float and exponent are numbers."
@@ -205,11 +209,14 @@ token whose span covers `16r1' still carries the text `1'."
 The reference scanner only recognises `_' while advancing past some
 earlier character, so a file that starts with a bare `_' is refused.  A
 `_' at the end of a word ends the word, and a `_' after whitespace
-escapes the following space or newline."
+continues the token when a word or digit follows."
   (should (equal (tl-aldor-parse-test--tokens "a_")
-                 '((id "a" ("<t>" 1 0) ("<t>" 1 2)))))
+                 '((id "a" ("<t>" 1 0) ("<t>" 1 1)))))
   (should-error (tl-aldor-parse-string "_" "<t>"))
   (should-error (tl-aldor-parse-string "_ x: Integer == 1;" "<t>"))
+  (should-error (tl-aldor-parse-string "_if: Integer == 1;" "<t>"))
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == a_ b")
+                 '(Define (Declare x Integer) ab)))
   (should (equal (tl-aldor-parse-test--sexpr "x: Integer == [1,_\n2]")
                  '(Define (Declare x Integer)
                           (Apply bracket \1 (LitInteger "2")))))
@@ -218,7 +225,10 @@ escapes the following space or newline."
                           (Apply bracket \1 (LitInteger "2")))))
   ;; An escaped digit is the identifier named by it, not an integer.
   (should (equal (tl-aldor-parse-test--sexpr "x: Integer == [1, _2]")
-                 '(Define (Declare x Integer) (Apply bracket \1 \2)))))
+                 '(Define (Declare x Integer) (Apply bracket \1 \2))))
+  ;; A `_' between digits joins them into one integer.
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == 1_2")
+                 '(Define (Declare x Integer) (LitInteger "12")))))
 
 (ert-deftest tl-aldor-lexer-string-escaped-newline ()
   "An escaped newline inside a string contributes no characters."
@@ -461,7 +471,12 @@ A qualified operator with no operand stays a bare name, as in `<$T'."
     "export foo: Integer;\nexport x: Integer from Integer;\n"
     "extend Integer: with { zz: Integer };\nlocal x: Integer;\n"
     "free y;\nfluid z: Integer;\ndefault d;\nfix fx;\n"
-    "define D: with { a: Integer };\n"))
+    "define D: with { a: Integer };\n"
+    "x: Integer == a_ b;\ny: Integer == a_-b;\nz: Integer == a_2b;\n"
+    "x: Integer == 1_2;\ny: Integer == 1_a;\nz: Integer == 16rG;\n"
+    "x: Integer == 1..2;\ny: Integer == 1.x;\nz: Integer == f.1.5;\n"
+    "x: Integer == f\n.5;\n"
+    "x: Integer == f .5;\ny: Integer == (f).5;\n"))
 
 (ert-deftest tl-aldor-parse-matches-aldor-fap ()
   "Every fixture parses to the tree `aldor -Fap' writes."
