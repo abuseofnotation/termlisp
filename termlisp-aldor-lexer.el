@@ -9,17 +9,21 @@
 ;;
 ;; The token kinds are `id', `kw' (an unescaped reserved word), `int',
 ;; `float', `string', `op' (a punctuation or operator spelling), `sys'
-;; (a pile marker), `blank' (an unescaped `?') and `eof'.  Every token
-;; carries its start and end positions.  The lexer follows the
-;; reference scanner in the Aldor sources:
+;; (a pile marker), `predoc'/`postdoc' (a `+++' or `++' documentation
+;; line), `blank' (an unescaped `?') and `eof'.  Every token carries
+;; its start and end positions.  The lexer follows the reference
+;; scanner in the Aldor sources:
 ;;
 ;; - `_' is the escape character; `_if' is the identifier `if', and
 ;;   inside a string `a_b' is the two characters `ab'.
 ;; - `0' and `1' are predefined identifiers, not integer literals;
 ;;   every other decimal group is a `LitInteger' in the parser.
-;; - `--' starts a line comment and `++' a documentation comment.
-;; - A `#...' line at column zero is a system command; `#include' is
-;;   ignored here, while pile mode is not implemented yet.
+;; - `--' starts a line comment and `++' a documentation comment;
+;;   `+++' marks a pre-document and `++' a post-document.
+;; - A `#...' line at column zero is a system command.  Includes and
+;;   conditionals are already gone by this point; the other directives
+;;   are skipped, except that `#pile' and `#endpile' become `sys'
+;;   tokens for the layout pass.
 ;;
 ;; The lexer knows nothing about grammar or expression precedence.
 
@@ -52,7 +56,8 @@ break resets it to `any'.")
 (cl-defstruct (tl-aldor-token (:constructor tl-aldor-token--make)
                               (:copier nil))
   "One lexical token of Aldor source."
-  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op', `sys', `blank' or `eof'.")
+  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op', `sys',
+`predoc', `postdoc', `blank' or `eof'.")
   (text "" :documentation "The token spelling; a string token holds its decoded contents.")
   (start nil :documentation "Source position of the token's first character.")
   (end nil :documentation "Source position just past the token's last character.")
@@ -160,7 +165,7 @@ SOURCE must be at the `#' that starts the line."
          (start (tl-source-index source))
          (end (or (string-search "\n" string start) (length string)))
          (line (substring string start end)))
-    (when (string-match "\\`#\\([A-Za-z_]+\\)" line)
+    (when (string-match "\\`#[ \t]*\\([A-Za-z_]+\\)" line)
       (match-string 1 line))))
 
 (defun tl-aldor-lexer--pile-directive-p (source)
@@ -197,7 +202,9 @@ SOURCE must be at the `#' that starts the line."
       (setq tl-aldor-lexer--line-start t))
     (let* ((text (string-trim
                   (tl-source-slice source begin (tl-source-index source))))
-           (word (car (split-string text "[ \t\n]+" t))))
+           (word (if (string-match "\\`#[ \t]*\\([A-Za-z_]+\\)" text)
+                     (concat "#" (match-string 1 text))
+                   text)))
       (tl-aldor-token--make :kind 'sys :text word :start start
                             :end (tl-source-point source)))))
 
@@ -218,10 +225,6 @@ for the token scanner, which refuses it."
          ((tl-aldor-lexer--blank-p char)
           (tl-aldor-lexer--advance source))
          ((and (eq char ?-) (eq (tl-source-peek source 1) ?-))
-          (while (and (not (tl-source-eof-p source))
-                      (not (eq (tl-source-peek source) ?\n)))
-            (tl-source-advance source)))
-         ((and (eq char ?+) (eq (tl-source-peek source 1) ?+))
           (while (and (not (tl-source-eof-p source))
                       (not (eq (tl-source-peek source) ?\n)))
             (tl-source-advance source)))
@@ -371,6 +374,25 @@ dot refused when the current float state is `no-dot'."
                           :start start
                           :end (tl-source-point source))))
 
+(defun tl-aldor-lexer--doc (source start)
+  "Scan a documentation comment at SOURCE starting after START.
+`+++' is a pre-document and `++' a post-document; the token's text is
+the remainder of the line.  The reference scanner sets `scIsInComment',
+so `_' is an ordinary character here and a line break still ends the
+token."
+  (let ((pre (eq (tl-source-peek source 2) ?+))
+        (chars nil))
+    (dotimes (_ (if pre 3 2))
+      (tl-source-advance source))
+    (while (let ((char (tl-source-peek source)))
+             (and char (not (eq char ?\n))))
+      (push (tl-source-peek source) chars)
+      (tl-source-advance source))
+    (tl-aldor-token--make :kind (if pre 'predoc 'postdoc)
+                          :text (apply #'string (nreverse chars))
+                          :start start
+                          :end (tl-source-point source))))
+
 (defun tl-aldor-lexer--operator (source start)
   "Scan an operator or punctuation token at SOURCE starting after START."
   (let ((matched nil)
@@ -439,6 +461,9 @@ escape character."
                       (eq (tl-source-peek source) ?.)
                       (tl-aldor-lexer--digit-p (tl-source-peek source 1)))
                  (tl-aldor-lexer--number source start))
+                ((and (eq (tl-source-peek source) ?+)
+                      (eq (tl-source-peek source 1) ?+))
+                 (tl-aldor-lexer--doc source start))
                 ((eq (tl-source-peek source) ?\")
                  (tl-aldor-lexer--string source start))
                 (t (tl-aldor-lexer--operator source start)))))

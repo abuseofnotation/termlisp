@@ -203,22 +203,34 @@ changing the lowering path.
   replaces indentation with `#settab`/`#backset`/`#backtab`, including
   a pile that runs to end of file and braces that suspend piling.
   `tl-aldor-parse--prepare-tokens` applies the reference semicolon
-  fixups around `}` before parsing.  Acceptance: conditionals,
+  fixups around `}` before parsing.  The remainder of `syscmd.c` is
+  mirrored too: an active `#error` is fatal, `#quit` raises
+  `termlisp-aldor-quit`, `#library`/`#libraryDir` are validated and
+  recorded when active, and unknown or empty directives are dropped.
+  `++`/`+++` lines become pre-/post-document tokens and count as
+  non-blank layout lines; the grammar consumes them into
+  `Documented`/`DocText` nodes, which normalisation erases to comment
+  metadata exactly as `abnDocumented` does.  Acceptance: conditionals,
   assertions, `#line`, include-once/`#reinclude`, `#includeDir`, pile
   markers, sibling and nested layout, a pile body, a missing
-  `#endpile`, and line breaks inside braces are tested; every one of
-  the 88 files in `aldor/lib/aldor/src` parses.
+  `#endpile`, line breaks inside braces, the post-scan directives, and
+  pre-/post-documents are tested; every one of the 88 files in
+  `aldor/lib/aldor/src` parses.
 
   Broader-corpus hardening (still P2): escaped reserved words as
   declarations (`_or`), a bare `with`/`add` type, prefix relations and
   additives (`is(T)`, `-$R(x)`), bare qualified operators (`<$T`), a
   label and its statement on one pile line (`@L72 if ...`), `_` at the
   end of a line, and very long piles all parse.  The 1190 files under
-  `aldor/lib` now give 1177 parses and 13 failures; those thirteen are
-  the deliberate scanner/layout error fixtures (tutorial sessions 1--4,
+  `aldor/lib` now give 1160 parses and 30 failures.  Thirteen are the
+  deliberate scanner/layout error fixtures (tutorial sessions 1--4,
   `bug1154`, `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that also
-  fail the reference `aldor -Fap`.  The set of files accepted here and
-  accepted by the reference now coincides.
+  fail the reference `aldor -Fap`; the other seventeen are the
+  `debuglib` sources whose active `#else` branch reaches `#error` under
+  the default options, which the reference also rejects.  The set of
+  files accepted here and accepted by the reference under default
+  options therefore coincides, apart from the archive loading that a
+  parse-only front end does not perform.
 
 ## Plan: compiling the Aldor source tree
 
@@ -233,21 +245,24 @@ criterion.
 
 1. The includer selects branches from `#assert` properties, expands
    includes once, honours `#reinclude`, resolves `#includeDir` relative
-   to the including file, and applies `#line` without losing origins.
+   to the including file, applies `#line` without losing origins, and
+   handles the post-scan commands (`#error`, `#quit`, `#library`,
+   `#libraryDir`, unknown directives).
 2. The lineariser reproduces `linear.c` for same-indent siblings,
-   deeper nesting, dedents, `#pile` to end of file, nested piles and
-   braces.
+   deeper nesting, dedents, `#pile` to end of file, nested piles,
+   braces, and documentation-only lines.
 3. Tokens carry the source file, line and tab-expanded column through
    both passes.
 4. `tl-aldor-parse-file` parses every file in `aldor/lib/aldor/src`
    without an error.
-5. Across the wider `aldor/lib` tree, 1177 of 1190 files parse; the 13
+5. Across the wider `aldor/lib` tree, 1160 of 1190 files parse; the 30
    failures are the scanner/layout error fixtures (tutorial sessions,
-   `bug1154`, `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that the
-   reference `aldor -Fap` also rejects.  Prefix operators, bare
-   qualified operators, pile labels that share a line with their
-   statement, `_` line continuations and long sibling chains are
-   covered by tests.
+   `bug1154`, `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) and the
+   `debuglib` sources that hit `#error` under the default options, all
+   of which the reference `aldor -Fap` also rejects.  Prefix operators,
+   bare qualified operators, pile labels that share a line with their
+   statement, `_` line continuations, documentation comments and long
+   sibling chains are covered by tests.
 
 ### B. Macro expansion and `abNormal` parity
 

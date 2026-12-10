@@ -161,18 +161,32 @@ reference scanner reports it."
                    (id "1" ("<t>" 1 2) ("<t>" 1 3))))))
 
 (ert-deftest tl-aldor-lexer-comments-and-directives ()
-  "Line comments vanish and an include line is skipped."
+  "Line comments vanish; documentation lines become tokens."
   (should (equal (tl-aldor-parse-test--tokens "a -- c\nb")
                  '((id "a" ("<t>" 1 0) ("<t>" 1 1))
                    (id "b" ("<t>" 2 0) ("<t>" 2 1)))))
   (should (equal (tl-aldor-parse-test--tokens "a ++ doc\nb")
                  '((id "a" ("<t>" 1 0) ("<t>" 1 1))
+                   (postdoc " doc" ("<t>" 1 2) ("<t>" 1 8))
                    (id "b" ("<t>" 2 0) ("<t>" 2 1)))))
   (should (equal (tl-aldor-parse-test--tokens "#include \"x\"\ny")
                  '((id "y" ("<t>" 2 0) ("<t>" 2 1)))))
   ;; The pile markers survive as system tokens for the lineariser.
   (should (equal (tl-aldor-parse-test--tokens "#pile")
                  '((sys "#pile" ("<t>" 1 0) ("<t>" 1 5))))))
+
+(ert-deftest tl-aldor-lexer-doc-comments ()
+  "`+++' is a pre-document and `++' a post-document.
+Both keep the rest of the line, including its leading space, and `_'
+is an ordinary character because the reference scanner is in a
+comment."
+  (should (equal (tl-aldor-parse-test--tokens "+++ pre\nx ++ post\ny")
+                 '((predoc " pre" ("<t>" 1 0) ("<t>" 1 7))
+                   (id "x" ("<t>" 2 0) ("<t>" 2 1))
+                   (postdoc " post" ("<t>" 2 2) ("<t>" 2 9))
+                   (id "y" ("<t>" 3 0) ("<t>" 3 1)))))
+  (should (equal (tl-aldor-parse-test--tokens "++a_b")
+                 '((postdoc "a_b" ("<t>" 1 0) ("<t>" 1 5))))))
 
 (ert-deftest tl-aldor-lexer-longest-operator ()
   "A multi-character operator wins over its prefix."
@@ -428,6 +442,22 @@ A qualified operator with no operand stays a bare name, as in `<$T'."
                  '(Define (Declare or (Apply -> (Declare a %) %))
                           (Lambda (Comma (Declare a %)) % (Label or \0))))))
 
+;;; Documentation comments
+
+(ert-deftest tl-aldor-parse-builds-documents ()
+  "Pre-documents and post-documents become DocText before normalisation.
+`abnDocumented' erases the wrapper and keeps the text as metadata, so
+the public tree has no `Documented' node; this test inspects the tree
+the parser builds first."
+  (let* ((tokens (tl-aldor-parse--layout
+                  (tl-aldor-tokenize "+++ pre\nf: Integer == 1;\n" "<t>")))
+         (parser (tl-aldor-parser--make :tokens tokens))
+         (node (tl-aldor-parse--labeled-sequence parser nil t)))
+    (should (tl-abn-node-p node 'Documented))
+    (should (tl-abn-node-p (nth 2 node) 'DocText))
+    (should (equal (nth 1 (nth 2 node)) " pre\n"))
+    (should (tl-abn-node-p (nth 1 node) 'Define))))
+
 ;;; Oracle against the reference parser
 
 (defconst tl-aldor-parse-test--sources
@@ -476,7 +506,14 @@ A qualified operator with no operand stays a bare name, as in `<$T'."
     "x: Integer == 1_2;\ny: Integer == 1_a;\nz: Integer == 16rG;\n"
     "x: Integer == 1..2;\ny: Integer == 1.x;\nz: Integer == f.1.5;\n"
     "x: Integer == f\n.5;\n"
-    "x: Integer == f .5;\ny: Integer == (f).5;\n"))
+    "x: Integer == f .5;\ny: Integer == (f).5;\n"
+    "+++ Doc for f\nf(x: Integer): Integer == x;\n"
+    "f: Integer == 1;\n+++ Doc for g\ng: Integer == 2;\n"
+    "f: Integer == 1;\n++ post doc for f\ng: Integer == 2;\n"
+    "+++ first line\n+++ second line\nf: Integer == 1;\n"
+    "C: Category == with { a: Integer ++ doc for a\n; b: Integer; }\n"
+    "#pile\n+++ doc\nf: Integer == 3\ng: Integer == 4\n"
+    "#pile\nf: Integer == 3 ++ doc for f\ng: Integer == 4\n"))
 
 (ert-deftest tl-aldor-parse-matches-aldor-fap ()
   "Every fixture parses to the tree `aldor -Fap' writes."

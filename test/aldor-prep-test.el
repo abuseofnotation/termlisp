@@ -125,6 +125,45 @@
                    "<t>"))
                  '("a" "#pile" "b" "#endpile" "c"))))
 
+(ert-deftest tl-aldor-prep-syscmd-error ()
+  "An active `#error' is fatal; an inactive one is ignored."
+  (let ((failure (condition-case err
+                     (tl-aldor-preprocess-string "#error stop now\n" "<t>")
+                   (error err))))
+    (should failure)
+    (should (string-match-p "stop now" (error-message-string failure))))
+  (should (equal (tl-aldor-prep-test--texts
+                  (tl-aldor-preprocess-string
+                   "#if Missing\n#error hidden\n#endif\nx\n" "<t>"))
+                 '("x"))))
+
+(ert-deftest tl-aldor-prep-syscmd-quit ()
+  "`#quit' signals the dedicated condition."
+  (should (eq (condition-case nil
+                  (progn (tl-aldor-preprocess-string "#quit\nx\n" "<t>")
+                         nil)
+                (termlisp-aldor-quit 'quit))
+              'quit)))
+
+(ert-deftest tl-aldor-prep-syscmd-library ()
+  "Library directives are checked only in an active branch."
+  (should (equal (tl-aldor-prep-test--texts
+                  (tl-aldor-preprocess-string
+                   (concat "#library Foo \"libfoo.al\"\n"
+                           "#libraryDir \"lib\"\n#mystery x\nx\n")
+                   "<t>"))
+                 '("x")))
+  (should-error (tl-aldor-preprocess-string
+                 "#library Foo libfoo.al\nx\n" "<t>"))
+  (should-error (tl-aldor-preprocess-string
+                 "#libraryDir lib\nx\n" "<t>"))
+  (should (equal (tl-aldor-prep-test--texts
+                  (tl-aldor-preprocess-string
+                   (concat "#if Missing\n#library Foo libfoo.al\n"
+                           "#libraryDir lib\n#endif\nx\n")
+                   "<t>"))
+                 '("x"))))
+
 ;;; Pile layout
 
 (ert-deftest tl-aldor-layout-markers ()

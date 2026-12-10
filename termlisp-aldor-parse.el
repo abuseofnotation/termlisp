@@ -115,6 +115,10 @@
   "Return non-nil when PARSER's token OFFSET is an identifier."
   (eq (tl-aldor-parse--kind parser offset) 'id))
 
+(defun tl-aldor-parse--at-doc-p (parser kind &optional offset)
+  "Return non-nil when PARSER's token OFFSET is a doc token of KIND."
+  (eq (tl-aldor-parse--kind parser offset) kind))
+
 (defun tl-aldor-parse--advance (parser)
   "Return PARSER's current token and advance past it."
   (let ((token (tl-aldor-parse--token parser)))
@@ -310,6 +314,24 @@ This is the normalised application shape: `(Apply f a b)' rather than
   "Return NODE wrapped in a Test node."
   (tl-aldor-parse--node 'Test node))
 
+(defun tl-aldor-parse--document (node doc)
+  "Return NODE wrapped in a Documented node carrying DOC, or NODE.
+DOC is a DocText node or nil, mirroring `abNewDocumented'."
+  (if doc
+      (tl-aldor-parse--node 'Documented node doc)
+    node))
+
+(defun tl-aldor-parse--doc-list (parser kind)
+  "Consume the KIND doc tokens at PARSER and return a DocText, or nil.
+KIND is `predoc' or `postdoc'.  Consecutive doc lines merge with a
+trailing newline per line, as `docNewFrList' does."
+  (let ((texts nil))
+    (while (tl-aldor-parse--at-doc-p parser kind)
+      (push (concat (tl-aldor-parse--text parser) "\n") texts)
+      (tl-aldor-parse--advance parser))
+    (when texts
+      (tl-aldor-parse--node 'DocText (apply #'concat (nreverse texts))))))
+
 ;;; Top-level structure
 
 (defun tl-aldor-parse--labeled-sequence (parser terminator empty)
@@ -325,10 +347,20 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
        ((and terminator (tl-aldor-parse--at-op-p parser terminator))
         (setq done t))
        (t
-        (push (tl-aldor-parse--labeled parser) items)
-        (if (tl-aldor-parse--at-op-p parser ";")
+        (let* ((pre (tl-aldor-parse--doc-list parser 'predoc))
+               (item (tl-aldor-parse--labeled parser))
+               (post (tl-aldor-parse--doc-list parser 'postdoc))
+               (item (tl-aldor-parse--document item pre))
+               (item (tl-aldor-parse--document item post))
+               (semicolon (tl-aldor-parse--at-op-p parser ";")))
+          (when semicolon
             (tl-aldor-parse--advance parser)
-          (setq done t)))))
+            ;; `CurlyContentA' allows one more post-document after the
+            ;; semicolon, in addition to `CurlyContentB's post-document.
+            (setq item (tl-aldor-parse--document
+                        item (tl-aldor-parse--doc-list parser 'postdoc))))
+          (push item items)
+          (unless semicolon (setq done t))))))
     (setq items (nreverse items))
     (cond ((null items)
            (if empty
@@ -1253,10 +1285,18 @@ The item ends at a `#backset', a `#backtab' or the end of input."
             (tl-aldor-parse--eof-p parser))
         (setq done t))
        (t
-        (push (tl-aldor-parse--labeled parser) items)
-        (if (tl-aldor-parse--at-op-p parser ";")
+        (let* ((pre (tl-aldor-parse--doc-list parser 'predoc))
+               (item (tl-aldor-parse--labeled parser))
+               (post (tl-aldor-parse--doc-list parser 'postdoc))
+               (item (tl-aldor-parse--document item pre))
+               (item (tl-aldor-parse--document item post))
+               (semicolon (tl-aldor-parse--at-op-p parser ";")))
+          (when semicolon
             (tl-aldor-parse--advance parser)
-          (setq done t)))))
+            (setq item (tl-aldor-parse--document
+                        item (tl-aldor-parse--doc-list parser 'postdoc))))
+          (push item items)
+          (unless semicolon (setq done t))))))
     (setq items (nreverse items))
     (cond ((null items) (tl-aldor-parse--node 'Nothing))
           ((null (cdr items)) (car items))
@@ -1382,6 +1422,11 @@ This mirrors the `abn0Parts' traversal of the reference compiler."
   (cond
    ((not (consp node)) node)
    ((eq (car node) 'Id) node)
+   ;; `abnDocumented' erases the wrapper and keeps the document as
+   ;; comment metadata, which `-Fap' does not print.  The DocText node
+   ;; is still built during parsing, but the normalised tree has none.
+   ((eq (car node) 'Documented)
+    (tl-aldor-parse--normalize (nth 1 node)))
    (t (let* ((tag (car node))
              (args (mapcar #'tl-aldor-parse--normalize (cdr node)))
              (args (if (eq tag 'Sequence)
@@ -1439,6 +1484,8 @@ keep their tag and arguments."
     (list 'LitFloat (nth 1 node)))
    ((tl-abn-node-p node 'LitString)
     (list 'LitString (nth 1 node)))
+   ((and (consp node) (eq (car node) 'Documented))
+    (tl-aldor-parse-sexpr (nth 1 node)))
    ((consp node)
     (cons (car node) (mapcar #'tl-aldor-parse-sexpr (cdr node))))
    (t node)))

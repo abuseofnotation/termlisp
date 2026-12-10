@@ -288,6 +288,16 @@ Return (NODE . NEXT-INDEX)."
   "Return non-nil when NODE holds no token."
   (null (tl-aldor-linear--first-token node)))
 
+(defun tl-aldor-linear--doc-only-p (node)
+  "Return non-nil when NODE holds only documentation tokens.
+The reference `linIsCom' treats such a line like a comment line, so it
+does not force a `#backset' before the next line."
+  (let ((tokens (tl-aldor-linear--tokens node)))
+    (and tokens
+         (cl-every (lambda (token)
+                     (memq (tl-aldor-token-kind token) '(predoc postdoc)))
+                   tokens))))
+
 (defun tl-aldor-linear--append-child (node child)
   "Append CHILD to the children of NODE, flattening a chain of siblings.
 Flattening keeps `tl-aldor-linear--rules' shallow for very long piles,
@@ -346,6 +356,7 @@ CONTEXT is the enclosing line, used by the reference algorithm."
     (cond
      ((or (tl-aldor-linear--blank-p left) (tl-aldor-linear--blank-p right))
       nil)
+     ((tl-aldor-linear--doc-only-p left) nil)
      ((or (null token1) (null token2)) t)
      ((or (equal (tl-aldor-token-text token1) ",")
           (tl-aldor-linear--is-opener-p token1))

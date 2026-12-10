@@ -1689,11 +1689,21 @@ A built-in front end now covers the text, lexical and grammatical stages
 that precede `aldor -Fap` output.  `termlisp-aldor-prep.el` mirrors the
 includer: it expands `#include`, `#reinclude` and `#includeDir`, selects
 `#if`/`#elseif`/`#else` branches from `#assert` properties, applies
-`#line`, and keeps a per-line file and line origin for diagnostics.
-`termlisp-aldor-lexer.el` scans positioned tokens, and
+`#line`, and keeps a per-line file and line origin for diagnostics.  It
+also applies the directives the reference handles after scanning: an
+active `#error` is fatal, `#quit` stops preprocessing, and
+`#library`/`#libraryDir` are validated and recorded (their archives are
+not loaded, which is the one semantic a parse-only front end cannot
+provide).  `termlisp-aldor-lexer.el` scans positioned tokens, turns
+`++`/`+++` lines into post- and pre-document tokens, and
 `termlisp-aldor-linear.el` replaces the indentation of `#pile` sections
 with the same `#settab`/`#backset`/`#backtab` markers as `linear.c`.
-`termlisp-aldor-parse.el` then builds the same unannotated tree
+Documentation lines count as non-blank but not as ordinary code, so
+they take part in layout without forcing a `#backset`; the grammar then
+consumes them into `Documented`/`DocText` nodes, which normalisation
+erases into comment metadata like `abnDocumented` does, leaving the
+`-Fap` shape unchanged.  `termlisp-aldor-parse.el` builds that same
+unannotated tree
 (accessible as an s-expression through `tl-aldor-parse-sexpr`) and
 applies the compiler's normalisations directly — a definition becomes a
 `Declare` plus nested labelled `Lambda`s, a domain-valued body wraps its
@@ -1701,9 +1711,11 @@ type in `(With TYPE ())`, an `Exit` below a non-sequence node is
 wrapped in a singleton `Sequence`, and a `Qualify` of an application
 moves onto its head.  Prefix operators (`is(T)`, `-$R(x)`) and bare
 qualified operators (`<$T`) are distinguished by whether an operand
-follows.  Every file in `aldor/lib/aldor/src` parses, and 1177 of the
-1190 files under `aldor/lib` do; the thirteen that do not are scanner
-and layout error fixtures that the reference compiler also rejects.
+follows.  Every file in `aldor/lib/aldor/src` parses, and 1160 of the
+1190 files under `aldor/lib` do; the thirty that do not are the scanner
+and layout error fixtures that the reference compiler also rejects, plus
+the `debuglib` sources whose active `#else` branch reaches `#error`
+under the default options.
 
 The lowering still takes the `-Fabn` route because it reads inferred
 syme types, which the parse stage does not carry.  The parser therefore

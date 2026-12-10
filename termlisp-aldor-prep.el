@@ -12,9 +12,13 @@
 ;; The output is a vector of (TEXT FILE LINE) triples, one per surviving
 ;; source line.  `#pile' and `#endpile' survive as marker lines because
 ;; the lexer turns them into tokens; the other directives disappear.
-;; A file is included once; `#reinclude' repeats it.  Properties are
-;; shared by an inclusion tree, while conditional nesting starts fresh
-;; in every included file, as in `include.c'.
+;; Directives that the reference processes after scanning are handled
+;; here too: an active `#error' is fatal, `#quit' signals
+;; `termlisp-aldor-quit', `#library' and `#libraryDir' are recorded
+;; (their archives are not loaded), and an unknown or empty directive
+;; is ignored.  A file is included once; `#reinclude' repeats it.
+;; Properties are shared by an inclusion tree, while conditional
+;; nesting starts fresh in every included file, as in `include.c'.
 ;;
 ;; Include lookup mirrors the compiler: the directory of the including
 ;; file first, then the `#includeDir' directories, then the include
@@ -25,6 +29,8 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'termlisp-base)
+
+(define-error 'termlisp-aldor-quit "Aldor #quit")
 
 (defcustom tl-aldor-source-include-directories nil
   "Extra directories searched for `#include' files.
@@ -39,6 +45,8 @@ Aldor installation's own include directory is searched last."
   (lines nil :documentation "Reversed list of (TEXT FILE LINE) triples.")
   (asserts nil :documentation "Asserted property names, most recent first.")
   (include-dirs nil :documentation "Directories added by `#includeDir'.")
+  (libraries nil :documentation "Libraries added by `#library', as (ID . FILE) pairs.")
+  (library-dirs nil :documentation "Directories added by `#libraryDir'.")
   (included (make-hash-table :test #'equal)
             :documentation "Truenames of files already included."))
 
@@ -135,10 +143,81 @@ A frame is (ENCLOSING-ACTIVE BRANCH-ACTIVE TAKEN).")
     (match-string 1 text)))
 
 (defun tl-aldor-prep--directive (text)
-  "Split TEXT, a `#' line, into (NAME . ARGUMENT)."
-  (if (string-match "\\`#\\([A-Za-z_]+\\)\\(.*\\)\\'" text)
+  "Split TEXT, a `#' line, into (NAME . ARGUMENT).
+Whitespace between the `#' and the name is allowed, as in the
+reference `restIfCmd'."
+  (if (string-match "\\`#[ \t]*\\([A-Za-z_]+\\)\\(.*\\)\\'" text)
       (cons (match-string 1 text) (match-string 2 text))
     (cons "" "")))
+
+(defun tl-aldor-prep--scan-id (text)
+  "Return (ID . TAIL) for the leading word of TEXT, or nil."
+  (let ((text (string-trim-left text "[ \t]+")))
+    (when (string-match "\\`\\([^ \t]+\\)\\(.*\\)\\'" text)
+      (cons (match-string 1 text) (match-string 2 text)))))
+
+(defun tl-aldor-prep--scan-quoted (text)
+  "Return (NAME . TAIL) for the leading quoted name of TEXT, or nil."
+  (let ((text (string-trim-left text "[ \t]+")))
+    (when (string-match "\\`\"\\([^\"]*\\)\"\\(.*\\)\\'" text)
+      (cons (match-string 1 text) (match-string 2 text)))))
+
+(defun tl-aldor-prep--require-library (argument where)
+  "Parse #library ARGUMENT at WHERE and return (ID . FILE)."
+  (let ((id (tl-aldor-prep--scan-id argument))
+        (file nil))
+    (when id
+      (setq file (tl-aldor-prep--scan-quoted (cdr id))))
+    (unless (and id file)
+      (error "Aldor #library needs an id and a quoted file at %s" where))
+    (cons (car id) (car file))))
+
+(defun tl-aldor-prep--require-library-dir (argument where)
+  "Parse #libraryDir ARGUMENT at WHERE and return its directory."
+  (let ((file (tl-aldor-prep--scan-quoted argument)))
+    (unless file
+      (error "Aldor #libraryDir needs a quoted directory at %s" where))
+    (car file)))
+
+(defun tl-aldor-prep--syscmd (state word argument where)
+  "Handle the post-scan system command WORD with ARGUMENT in STATE.
+This mirrors the commands `syscmd.c' processes after scanning.  WHERE
+names the source position for diagnostics.  Return non-nil when WORD
+is one of them; an unknown command is ignored here (the reference
+warns about it and drops it) and an empty command is a no-op."
+  (let ((active (tl-aldor-prep--active-p)))
+    (cond
+     ((equal word "") t)
+     ((equal word "library")
+      ;; `scmdProcessOrCheck' only validates and records a library when
+      ;; the enclosing branch is active.
+      (when active
+        (push (tl-aldor-prep--require-library argument where)
+              (tl-aldor-prep-state-libraries state)))
+      t)
+     ((equal word "libraryDir")
+      (when active
+        (push (tl-aldor-prep--require-library-dir argument where)
+              (tl-aldor-prep-state-library-dirs state)))
+      t)
+     ((equal word "includeDir")
+      ;; This normally never reaches here because the includer handles
+      ;; it; validate the argument anyway, as `scmdProcess' does.
+      (when active
+        (tl-aldor-prep--require-library-dir argument where))
+      t)
+     ((equal word "error")
+      (when active
+        (error "Aldor #error at %s: %s" where
+               (tl-aldor-prep--trim argument)))
+      t)
+     ((equal word "quit")
+      (when active
+        (signal 'termlisp-aldor-quit
+                (list (format "Aldor #quit at %s" where))))
+      t)
+     ((equal word "int") t)
+     (t nil))))
 
 (defun tl-aldor-prep--emit (state text file line)
   "Record TEXT from FILE at LINE in STATE."
@@ -220,7 +299,9 @@ A frame is (ENCLOSING-ACTIVE BRANCH-ACTIVE TAKEN).")
                  ((member word '("pile" "endpile"))
                   (when (tl-aldor-prep--active-p)
                     (tl-aldor-prep--emit state text name line-no)))
-                 (t nil)))
+                 (t (tl-aldor-prep--syscmd
+                     state word argument
+                     (format "%s:%d" (or name "<string>") line-no)))))
             (when (tl-aldor-prep--active-p)
               (tl-aldor-prep--emit state text name line-no))))))))
 
@@ -311,7 +392,9 @@ INCLUDE-DIRS and ASSERTS are as in `tl-aldor-preprocess-file'."
              ((member word '("pile" "endpile"))
               (when (tl-aldor-prep--active-p)
                 (tl-aldor-prep--emit state text file line-no)))
-             (t nil)))
+             (t (tl-aldor-prep--syscmd
+                 state word argument
+                 (format "%s:%d" (or file "<string>") line-no)))))
         (when (tl-aldor-prep--active-p)
           (tl-aldor-prep--emit state text file line-no))))
     (vconcat (nreverse (tl-aldor-prep-state-lines state)))))
