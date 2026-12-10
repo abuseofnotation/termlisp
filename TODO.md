@@ -10,20 +10,29 @@ work should be added below the decisions with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1115/1115.
-- `make compile` — 0 byte-compile warnings.  Every library file also
-  byte-compiles clean when it is compiled alone in a fresh Emacs, which is
-  the condition native compilation meets.
-- checkdoc — no new normalized warnings against a fresh base.
-- `parsecheck.sh` — the reader accepts the tree.
-- `loaddefs-generate` — no prefix warning.
-- the kind oracle
-  `tl-kind-preserve-oracle-buckets-the-prelude-rules` — every prelude
-  type-level rule falls in exactly one of `preserved`, `violated` or
-  `cannot-check`, with the violated family pinned by name and count.
+- `make test` — the full ERT suite, currently 1138/1138.
+- `make gates` — the remaining gates in one command: 0 byte-compile
+  warnings, no new normalized checkdoc warning against
+  `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
+  file, `loaddefs-generate` drops no prefix, and the kind oracle passes.
+  Each gate can also run alone:
+  - `make compile` — 0 byte-compile warnings.  Every library file also
+    byte-compiles clean when it is compiled alone in a fresh Emacs,
+    which is the condition native compilation meets.
+  - `emacs -Q --batch -L . -L test -l test/gates.el checkdoc` — no new
+    warning against the recorded baseline; a warning that stops firing
+    is reported so the baseline can be regenerated.
+  - `emacs -Q --batch -L . -L test -l test/gates.el parsecheck` — the
+    reader accepts the tree.
+  - `emacs -Q --batch -L . -L test -l test/gates.el loaddefs` — no
+    prefix warning.
+  - the kind oracle
+    `tl-kind-preserve-oracle-buckets-the-prelude-rules` — every prelude
+    type-level rule falls in exactly one of `preserved`, `violated` or
+    `cannot-check`, with the violated family pinned by name and count.
 
-`make compile` and `make test` both start with `make clean`; a stale `.elc`
-otherwise can hide a red tree.
+`make compile`, `make test` and `make gates` all start with `make clean`;
+a stale `.elc` otherwise can hide a red tree.
 
 Termlisp has no external packages.  `Package-Requires` names only Emacs
 27.1, the numeric tower uses the Calc that ships with Emacs, and the monads
@@ -205,10 +214,11 @@ changing the lowering path.
   additives (`is(T)`, `-$R(x)`), bare qualified operators (`<$T`), a
   label and its statement on one pile line (`@L72 if ...`), `_` at the
   end of a line, and very long piles all parse.  The 1190 files under
-  `aldor/lib` now give 1178 parses and 12 failures; those twelve are
+  `aldor/lib` now give 1177 parses and 13 failures; those thirteen are
   the deliberate scanner/layout error fixtures (tutorial sessions 1--4,
-  `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that also fail the
-  reference `aldor -Fap`.
+  `bug1154`, `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that also
+  fail the reference `aldor -Fap`.  The set of files accepted here and
+  accepted by the reference now coincides.
 
 ## Plan: compiling the Aldor source tree
 
@@ -231,11 +241,13 @@ criterion.
    both passes.
 4. `tl-aldor-parse-file` parses every file in `aldor/lib/aldor/src`
    without an error.
-5. Across the wider `aldor/lib` tree, 1178 of 1190 files parse; the 12
-   failures are the scanner/layout error fixtures that the reference
-   `aldor -Fap` also rejects.  Prefix operators, bare qualified
-   operators, pile labels that share a line with their statement, `_`
-   line continuations and long sibling chains are covered by tests.
+5. Across the wider `aldor/lib` tree, 1177 of 1190 files parse; the 13
+   failures are the scanner/layout error fixtures (tutorial sessions,
+   `bug1154`, `linear1`--`linear3`, `scan0`--`scan3`, `unbal`) that the
+   reference `aldor -Fap` also rejects.  Prefix operators, bare
+   qualified operators, pile labels that share a line with their
+   statement, `_` line continuations and long sibling chains are
+   covered by tests.
 
 ### B. Macro expansion and `abNormal` parity
 
@@ -275,6 +287,36 @@ criterion.
    refused file by stage and position without aborting the run, and
    byte-compiles the files it accepts; `make test` and `make compile`
    stay green.
+
+### Inventory: the lowering's inferred-type dependencies (B1)
+
+Replacing `aldor -Fabn` with a built-in parser requires more than a
+tree: the lowering also reads inferred syme types.  All five sites call
+`tl-abn-syme-type` (`termlisp-aldor.el`), and each needs a type that a
+scope pass over `Declare`/`Define` can reconstruct:
+
+1. `tl-aldor--arrow-branch-index` (:1812) — the first parameter type of
+   a syme's arrow type selects the overloaded clause a call payload
+   belongs to.  From the `Declare` of each clause.
+2. `tl-aldor--resolve-type-alias` (:1831) — follows an `Id` type alias
+   to a structural type before record/union projection.  From local
+   `Declare`/`Define` bindings; no unification is needed.
+3. `tl-aldor--expr-type-sefo`, `Id` branch (:1861) — the static type
+   of an identifier used as a payload, bracket argument or projection
+   receiver.  From the scope entry for that name.
+4. `tl-aldor--expr-type-sefo`, `Apply` branch (:1867) — the result
+   type of the callee's arrow type, or the owner's declaration type
+   for an array/record projection.  From the callee's `Declare`.
+5. `tl-aldor--union-bracket-tag` (:1933) — the `original` syme's arrow
+   type names the union branch a `bracket` call constructs.  From the
+   per-branch `Declare`s of `bracket`, which the parser already sees as
+   repeated clauses.
+
+None of the five needs full inference over arbitrary expressions: each
+resolves a name to its written declaration, so a scope pass plus alias
+lookup suffices.  A construct whose type cannot be recovered (for
+example a value produced only by a macro expansion) must be refused by
+name and position instead of guessed.
 
 ### Stage 3: Aldor front end (A1--A6)
 

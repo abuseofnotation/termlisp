@@ -2,11 +2,23 @@ EMACS ?= emacs
 
 LOAD_PATH = -L . -L test
 
-.PHONY: test compile clean
+.PHONY: test compile gates clean
 
 test: clean
 	$(EMACS) -Q --batch $(LOAD_PATH) -l test/aldor-test.el \
 	  -f ert-run-tests-batch-and-exit
+
+# The standing gates in one command: 0 byte-compile warnings, no new
+# checkdoc warning against test/checkdoc-baseline.txt, the reader
+# accepts every library file, autoload generation drops no prefix, and
+# the kind oracle passes.
+gates: clean
+	$(EMACS) -Q --batch $(LOAD_PATH) -f batch-byte-compile termlisp*.el
+	$(EMACS) -Q --batch $(LOAD_PATH) -l test/gates.el checkdoc
+	$(EMACS) -Q --batch $(LOAD_PATH) -l test/gates.el parsecheck
+	$(EMACS) -Q --batch $(LOAD_PATH) -l test/gates.el loaddefs
+	$(EMACS) -Q --batch $(LOAD_PATH) -l test/aldor-test.el \
+	  --eval '(ert-run-tests-batch-and-exit "tl-kind-preserve-oracle-buckets-the-prelude-rules")'
 
 compile: clean
 	$(EMACS) -Q --batch $(LOAD_PATH) -f batch-byte-compile termlisp*.el

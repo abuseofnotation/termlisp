@@ -179,7 +179,93 @@ name `/\\'."
                    (op ".." ("<t>" 1 9) ("<t>" 1 11))
                    (op "." ("<t>" 1 12) ("<t>" 1 13))))))
 
-;;; Parser shapes
+(ert-deftest tl-aldor-lexer-number-edges ()
+  "Radix fractions take upper-case digits; radix `0'/`1' are identifiers.
+The reference scanner names the special identifiers by the digit, so a
+token whose span covers `16r1' still carries the text `1'."
+  (should (equal (tl-aldor-parse-test--tokens "16r1.F 16r1 16r10 2r0")
+                 '((float "16r1.F" ("<t>" 1 0) ("<t>" 1 6))
+                   (id "1" ("<t>" 1 7) ("<t>" 1 11))
+                   (int "16r10" ("<t>" 1 12) ("<t>" 1 17))
+                   (id "0" ("<t>" 1 18) ("<t>" 1 21))))))
+
+(ert-deftest tl-aldor-lexer-blank-and-word-characters ()
+  "A leading unescaped `?' is the blank token; `!/%' may appear inside.
+`#' and `~' stay operator spellings that the grammar accepts as names."
+  (should (equal (tl-aldor-parse-test--tokens "? a? b!c %d # ~")
+                 '((blank "?" ("<t>" 1 0) ("<t>" 1 1))
+                   (id "a?" ("<t>" 1 2) ("<t>" 1 4))
+                   (id "b!c" ("<t>" 1 5) ("<t>" 1 8))
+                   (id "%d" ("<t>" 1 9) ("<t>" 1 11))
+                   (op "#" ("<t>" 1 12) ("<t>" 1 13))
+                   (op "~" ("<t>" 1 14) ("<t>" 1 15))))))
+
+(ert-deftest tl-aldor-lexer-escape-at-end ()
+  "A `_' with nothing before it is an error; after whitespace it continues.
+The reference scanner only recognises `_' while advancing past some
+earlier character, so a file that starts with a bare `_' is refused.  A
+`_' at the end of a word ends the word, and a `_' after whitespace
+escapes the following space or newline."
+  (should (equal (tl-aldor-parse-test--tokens "a_")
+                 '((id "a" ("<t>" 1 0) ("<t>" 1 2)))))
+  (should-error (tl-aldor-parse-string "_" "<t>"))
+  (should-error (tl-aldor-parse-string "_ x: Integer == 1;" "<t>"))
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == [1,_\n2]")
+                 '(Define (Declare x Integer)
+                          (Apply bracket \1 (LitInteger "2")))))
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == [1, _\n2]")
+                 '(Define (Declare x Integer)
+                          (Apply bracket \1 (LitInteger "2")))))
+  ;; An escaped digit is the identifier named by it, not an integer.
+  (should (equal (tl-aldor-parse-test--sexpr "x: Integer == [1, _2]")
+                 '(Define (Declare x Integer) (Apply bracket \1 \2)))))
+
+(ert-deftest tl-aldor-lexer-string-escaped-newline ()
+  "An escaped newline inside a string contributes no characters."
+  (should (equal (tl-aldor-parse-test--sexpr "x: String == \"a_\nb\"")
+                 '(Define (Declare x String) (LitString "ab")))))
+
+(defun tl-aldor-parse-test--ids (node)
+  "Return every Id node in the annotated tree NODE."
+  (cond
+   ((not (consp node)) nil)
+   ((eq (car node) 'Id) (list node))
+   ((symbolp (car node))
+    (mapcan #'tl-aldor-parse-test--ids (cdr node)))
+   (t nil)))
+
+(defun tl-aldor-parse-test--id-named (tree name)
+  "Return the first Id node in TREE named NAME."
+  (cl-find-if (lambda (id) (eq (tl-abn-id-name id) name))
+              (tl-aldor-parse-test--ids tree)))
+
+(ert-deftest tl-aldor-parse-fricas-include ()
+  "`#include \"fricas\"' parses and every Id keeps its own file and line.
+The header's nodes point at `fricas.as'; the appended declaration points
+at the file that includes it."
+  (let ((algebra (expand-file-name "algebra" tl-aldor-fricas-dir)))
+    (skip-unless (file-exists-p (expand-file-name "fricas.as" algebra)))
+    (let* ((dir (make-temp-file "tl-fricas-" t))
+           (file (expand-file-name "main.as" dir))
+           (tree nil))
+      (unwind-protect
+          (progn
+            (with-temp-file file
+              (insert "#include \"fricas\"\nx: Integer == 1;\n"))
+            (setq tree (tl-aldor-parse-file file (list algebra)))
+            (let ((x (cl-find-if
+                      (lambda (id)
+                        (and (eq (tl-abn-id-name id) 'x)
+                             (equal (tl-source-position-file
+                                     (tl-abn-id-srcpos id))
+                                    file)))
+                      (tl-aldor-parse-test--ids tree))))
+              (should (equal (tl-abn-id-srcpos x) (list file 2 0))))
+            (should (equal (tl-abn-id-srcpos
+                            (tl-aldor-parse-test--id-named tree 'FriCASLib))
+                           (list (expand-file-name "fricas.as" algebra)
+                                 4 12))))
+        (delete-directory dir t)))))
 
 (ert-deftest tl-aldor-parse-define ()
   "A definition becomes a Declare and a labelled Lambda."
@@ -188,6 +274,43 @@ name `/\\'."
                    (Declare f (Apply -> (Declare x Integer) Integer))
                    (Lambda (Comma (Declare x Integer)) Integer
                            (Label f (Apply + x \1)))))))
+
+(ert-deftest tl-aldor-parse-declarations ()
+  "Every declaration keyword keeps the shape `aldor -Fap' writes.
+`inline', `import' and `export' wrap their body in the `With' that
+`abnInline'/`abnImport'/`abnExport' add, moving a bare name into the
+base; `define' normalises away."
+  (should (equal (tl-aldor-parse-test--sexpr "inline f")
+                 '(Inline (With f nil) nil)))
+  (should (equal (tl-aldor-parse-test--sexpr "inline x: Integer")
+                 '(Inline (With nil (Declare x Integer)) nil)))
+  (should (equal (tl-aldor-parse-test--sexpr "import from Integer")
+                 '(Import nil Integer)))
+  (should (equal (tl-aldor-parse-test--sexpr "import Integer from Foo")
+                 '(Import (With Integer nil) Foo)))
+  (should (equal (tl-aldor-parse-test--sexpr "export foo: Integer")
+                 '(Export (Declare foo Integer) nil nil)))
+  (should (equal (tl-aldor-parse-test--sexpr "export x: Integer from Integer")
+                 '(Export (With nil (Declare x Integer)) Integer nil)))
+  (should (equal (tl-aldor-parse-test--sexpr
+                  "extend Integer: with { zz: Integer }")
+                 '(Extend (Declare Integer
+                                   (With nil (Declare zz Integer))))))
+  (should (equal (tl-aldor-parse-test--sexpr "local x: Integer")
+                 '(Local (Declare x Integer))))
+  (should (equal (tl-aldor-parse-test--sexpr "free y") '(Free y)))
+  (should (equal (tl-aldor-parse-test--sexpr "fluid z: Integer")
+                 '(Fluid (Declare z Integer))))
+  (should (equal (tl-aldor-parse-test--sexpr "default d") '(Default d)))
+  (should (equal (tl-aldor-parse-test--sexpr "fix fx") '(Fix fx)))
+  (should (equal (tl-aldor-parse-test--sexpr "define D: with { a: Integer }")
+                 '(Declare D (With nil (Declare a Integer)))))
+  ;; A macro is expanded away before `-Fap', so its node is pinned here
+  ;; rather than by the oracle.
+  (should (equal (tl-aldor-parse-test--sexpr "macro m == x")
+                 '(Macro (Define m x))))
+  (should (equal (tl-aldor-parse-test--sexpr "macro { m == x; n == y }")
+                 '(Macro (Sequence (Define m x) (Define n y))))))
 
 (ert-deftest tl-aldor-parse-curried-define ()
   "Curried arguments nest Lambdas and arrow types left to right."
@@ -327,7 +450,18 @@ A qualified operator with no operand stays a bare name, as in `<$T'."
     "se(T: with): Boolean == is(T) has g(T);\n"
     "#pile\n@L1    if p then goto L2\n       x := 1\n@L2    x := 2\n"
     "#pile\nx: Integer == [1,_\n2]\n"
-    "#pile\n_or(a: %): % == 0\n"))
+    "#pile\n_or(a: %): % == 0\n"
+    "x: Float == 16r1.Fe2;\ny: Integer == 16r1;\nz: Integer == 16r10;\n"
+    "x: String == \"a_\nb\";\n"
+    "x: Integer == [1,_\n2];\n"
+    "x: Integer == #;\ny: Integer == ~;\n"
+    "f(a?, b!c, %d);\n"
+    "import from Integer;\nimport Integer from Foo;\n"
+    "inline f;\ninline x: Integer;\n"
+    "export foo: Integer;\nexport x: Integer from Integer;\n"
+    "extend Integer: with { zz: Integer };\nlocal x: Integer;\n"
+    "free y;\nfluid z: Integer;\ndefault d;\nfix fx;\n"
+    "define D: with { a: Integer };\n"))
 
 (ert-deftest tl-aldor-parse-matches-aldor-fap ()
   "Every fixture parses to the tree `aldor -Fap' writes."

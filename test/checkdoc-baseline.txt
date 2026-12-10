@@ -1,0 +1,184 @@
+termlisp-abn.el: All variables and subroutines might as well have a documentation string
+termlisp-abn.el: All variables and subroutines might as well have a documentation string
+termlisp-aldor-parse.el: Argument ‘parser’ should appear (as PARSER) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘abn’ should appear (as ABN) in the doc string
+termlisp-aldor.el: Argument ‘opts’ should appear (as OPTS) in the doc string
+termlisp-aldor.el: Argument ‘sefo’ should appear (as SEFO) in the doc string
+termlisp-aldor.el: Disambiguate exec-path by preceding w/ function,command,variable,option or symbol.
+termlisp-aldor.el: First line is not a complete sentence
+termlisp-aldor.el: Messages should start with a capital letter
+termlisp-aldor.el: Messages should start with a capital letter
+termlisp-aldor.el: Messages should start with a capital letter
+termlisp-aldor.el: Messages should start with a capital letter
+termlisp-aldor.el: Open parenthesis in column 0 should be escaped
+termlisp-aldor.el: Open parenthesis in column 0 should be escaped
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: All variables and subroutines might as well have a documentation string
+termlisp-builtins.el: Argument ‘fmt’ should appear (as FMT) in the doc string
+termlisp-builtins.el: Argument ‘name’ should appear (as NAME) in the doc string
+termlisp-builtins.el: Argument ‘name’ should appear (as NAME) in the doc string
+termlisp-builtins.el: Argument ‘test’ should appear (as TEST) in the doc string
+termlisp-case.el: Argument ‘bindings’ should appear (as BINDINGS) in the doc string
+termlisp-case.el: Argument ‘clauses’ should appear (as CLAUSES) in the doc string
+termlisp-case.el: Argument ‘clauses’ should appear (as CLAUSES) in the doc string
+termlisp-elaborate.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-elaborate.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-elaborate.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-elaborate.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: All variables and subroutines might as well have a documentation string
+termlisp-emit.el: Argument ‘sym’ should appear (as SYM) in the doc string
+termlisp-emit.el: Symbols t and nil should not appear in single quotes
+termlisp-eval.el: Argument ‘arg-thunks’ should appear (as ARG-THUNKS) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-eval.el: First line is not a complete sentence
+termlisp-graph-unify.el: First line is not a complete sentence
+termlisp-graph.el: Argument ‘bindings’ should appear (as BINDINGS) in the doc string
+termlisp-graph.el: Argument ‘graph’ should appear (as GRAPH) in the doc string
+termlisp-graph.el: Argument ‘phase’ should appear (as PHASE) in the doc string
+termlisp-graph.el: Argument ‘rules’ should appear (as RULES) in the doc string
+termlisp-graph.el: Argument ‘rule’ should appear (as RULE) in the doc string
+termlisp-graph.el: Argument ‘seen’ should appear (as SEEN) in the doc string
+termlisp-io.el: Argument ‘n’ should appear (as N) in the doc string
+termlisp-io.el: Lisp symbol ‘standard-input’ should appear in quotes
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: All variables and subroutines might as well have a documentation string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-ir-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: All variables and subroutines might as well have a documentation string
+termlisp-kinds.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-kinds.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-numeric.el: All variables and subroutines might as well have a documentation string
+termlisp-numeric.el: All variables and subroutines might as well have a documentation string
+termlisp-numeric.el: All variables and subroutines might as well have a documentation string
+termlisp-numeric.el: Argument ‘im’ should appear (as IM) in the doc string
+termlisp-numeric.el: Argument ‘im’ should appear (as IM) in the doc string
+termlisp-numeric.el: Open parenthesis in column 0 should be escaped
+termlisp-numeric.el: Open parenthesis in column 0 should be escaped
+termlisp-pattern.el: Argument ‘bindings’ should appear (as BINDINGS) in the doc string
+termlisp-reader.el: Argument ‘radix’ should appear (as RADIX) in the doc string
+termlisp-resolve.el: Argument ‘n’ should appear (as N) in the doc string
+termlisp-types.el: Argument ‘a’ should appear (as A) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
+termlisp-types.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-types.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-types.el: Argument ‘form’ should appear (as FORM) in the doc string
+termlisp-types.el: Argument ‘name’ should appear (as NAME) in the doc string
+termlisp-types.el: Argument ‘pindex’ should appear (as PINDEX) in the doc string
+termlisp-types.el: Argument ‘ty’ should appear (as TY) in the doc string
+termlisp-types.el: First line is not a complete sentence
+termlisp-types.el: First line is not a complete sentence
+termlisp-types.el: First line is not a complete sentence
+termlisp-types.el: First line is not a complete sentence

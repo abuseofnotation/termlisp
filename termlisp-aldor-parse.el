@@ -419,6 +419,19 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
         (tl-aldor-parse--infixed-list parser))
     (tl-aldor-parse--node 'Nothing)))
 
+(defun tl-aldor-parse--declaration-with (what)
+  "Wrap WHAT the way `abnWith' leaves an inline, import or export body.
+The abnormal pass first gives a non-`With' body the shape `(With ()
+WHAT)', then moves a bare identifier or application into the base, so
+`inline f' becomes `(With f ())' while `inline x: Integer' stays
+`(With () (Declare x Integer))'."
+  (cond
+   ((memq (car what) '(With Nothing)) what)
+   ((memq (car what) '(Id Apply))
+    (tl-aldor-parse--node 'With what (tl-aldor-parse--node 'Nothing)))
+   (t
+    (tl-aldor-parse--node 'With (tl-aldor-parse--node 'Nothing) what))))
+
 (defun tl-aldor-parse--declaration (parser)
   "Parse a Declaration from PARSER."
   (let ((keyword (tl-aldor-parse--text parser)))
@@ -445,11 +458,15 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
      ((equal keyword "inline")
       (let ((what (tl-aldor-parse--optional-sig parser))
             (from (tl-aldor-parse--optional-from parser)))
-        (tl-aldor-parse--node 'Inline what from)))
+        (tl-aldor-parse--node 'Inline
+                              (tl-aldor-parse--declaration-with what)
+                              from)))
      ((equal keyword "import")
       (let ((what (tl-aldor-parse--optional-sig parser))
             (from (tl-aldor-parse--optional-from parser)))
-        (tl-aldor-parse--node 'Import what from)))
+        (tl-aldor-parse--node 'Import
+                              (tl-aldor-parse--declaration-with what)
+                              from)))
      ((equal keyword "export")
       (let* ((what (tl-aldor-parse--optional-sig parser))
              (to (if (tl-aldor-parse--at-kw-p parser "to")
@@ -457,7 +474,13 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
                        (tl-aldor-parse--advance parser)
                        (tl-aldor-parse--infixed parser))
                    (tl-aldor-parse--node 'Nothing)))
-             (from (tl-aldor-parse--optional-from parser)))
+             (from (tl-aldor-parse--optional-from parser))
+             ;; `abnExport' leaves `export WHAT;' alone but wraps a
+             ;; body that names a source or destination.
+             (what (if (or (not (tl-abn-node-p to 'Nothing))
+                           (not (tl-abn-node-p from 'Nothing)))
+                       (tl-aldor-parse--declaration-with what)
+                     what)))
         (tl-aldor-parse--node 'Export what from to)))
      (t (tl-aldor-parse--error parser "unsupported declaration `%s'" keyword)))))
 

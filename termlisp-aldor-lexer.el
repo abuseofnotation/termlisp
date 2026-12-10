@@ -8,9 +8,10 @@
 ;; front end that will eventually replace the external `aldor' parser.
 ;;
 ;; The token kinds are `id', `kw' (an unescaped reserved word), `int',
-;; `float', `string', `op' (a punctuation or operator spelling) and
-;; `eof'.  Every token carries its start and end positions.  The lexer
-;; follows the reference scanner in the Aldor sources:
+;; `float', `string', `op' (a punctuation or operator spelling), `sys'
+;; (a pile marker), `blank' (an unescaped `?') and `eof'.  Every token
+;; carries its start and end positions.  The lexer follows the
+;; reference scanner in the Aldor sources:
 ;;
 ;; - `_' is the escape character; `_if' is the identifier `if', and
 ;;   inside a string `a_b' is the two characters `ab'.
@@ -39,7 +40,7 @@ continues the current line and this flag stays nil.")
 (cl-defstruct (tl-aldor-token (:constructor tl-aldor-token--make)
                               (:copier nil))
   "One lexical token of Aldor source."
-  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op', `sys' or `eof'.")
+  (kind 'eof :documentation "One of `id', `kw', `int', `float', `string', `op', `sys', `blank' or `eof'.")
   (text "" :documentation "The token spelling; a string token holds its decoded contents.")
   (start nil :documentation "Source position of the token's first character.")
   (end nil :documentation "Source position just past the token's last character.")
@@ -157,7 +158,10 @@ SOURCE must be at the `#' that starts the line."
   (memq char '(?\s ?\t ?\n ?\r ?\f)))
 
 (defun tl-aldor-lexer--skip-space (source)
-  "Advance SOURCE past whitespace, comments and non-pile directives."
+  "Advance SOURCE past whitespace, comments and non-pile directives.
+A `_' followed by whitespace continues the line, but only after some
+earlier character: a `_' at the very start of the input is left for the
+token scanner, which refuses it as the reference does."
   (let ((done nil))
     (while (not done)
       (let ((char (tl-source-peek source)))
@@ -167,7 +171,8 @@ SOURCE must be at the `#' that starts the line."
           (when (eq char ?\n)
             (setq tl-aldor-lexer--line-start t))
           (tl-source-advance source))
-         ((and (eq char ?_)
+         ((and (> (tl-source-index source) 0)
+               (eq char ?_)
                (or (null (tl-source-peek source 1))
                    (tl-aldor-lexer--space-p (tl-source-peek source 1))))
           (tl-source-advance source)
@@ -217,9 +222,14 @@ SOURCE must be at the `#' that starts the line."
           (tl-source-advance source))
          (t (setq done t)))))
     (let* ((text (apply #'string (nreverse chars)))
-           (kind (if (or escaped (not (gethash text tl-aldor-lexer--keyword-table)))
-                     'id
-                   'kw)))
+           (kind (cond
+                  ;; An unescaped word that starts with `?' is the
+                  ;; blank token, which has no grammar rule.
+                  ((and (not escaped) (eq (aref text 0) ??)) 'blank)
+                  ((or escaped
+                       (not (gethash text tl-aldor-lexer--keyword-table)))
+                   'id)
+                  (t 'kw))))
       (when (string-empty-p text)
         (tl-source-error source "empty identifier"))
       (tl-aldor-token--make :kind kind :text text :start start
@@ -228,6 +238,7 @@ SOURCE must be at the `#' that starts the line."
 (defun tl-aldor-lexer--number (source start)
   "Scan a number at SOURCE starting after position START."
   (let ((begin (tl-source-index source))
+        (radix nil)
         (exponent nil)
         (point nil))
     (while (tl-aldor-lexer--digit-p (tl-source-peek source))
@@ -236,6 +247,7 @@ SOURCE must be at the `#' that starts the line."
                (let ((next (tl-source-peek source 1)))
                  (or (tl-aldor-lexer--digit-p next)
                      (tl-aldor-lexer--upper-p next))))
+      (setq radix t)
       (tl-source-advance source)
       (while (let ((char (tl-source-peek source)))
                (and char (or (tl-aldor-lexer--digit-p char)
@@ -245,7 +257,12 @@ SOURCE must be at the `#' that starts the line."
                (not (eq (tl-source-peek source 1) ?.)))
       (setq point t)
       (tl-source-advance source)
-      (while (tl-aldor-lexer--digit-p (tl-source-peek source))
+      ;; A radix fraction may continue with upper-case digits, as in
+      ;; `16r1.F'.
+      (while (let ((char (tl-source-peek source)))
+               (and char
+                    (or (tl-aldor-lexer--digit-p char)
+                        (and radix (tl-aldor-lexer--upper-p char)))))
         (tl-source-advance source)))
     (when (memq (tl-source-peek source) '(?e ?E))
       (let ((next (tl-source-peek source 1)))
@@ -259,10 +276,18 @@ SOURCE must be at the `#' that starts the line."
           (while (tl-aldor-lexer--digit-p (tl-source-peek source))
             (tl-source-advance source)))))
     (let* ((text (tl-source-slice source begin (tl-source-index source)))
-           (kind (cond ((member text '("0" "1")) 'id)
+           (whole (if radix
+                      (substring text (1+ (string-search "r" text)))
+                    text))
+           ;; `0' and `1' are identifiers, even with a radix and even
+           ;; when the radix is not ten; their name is the digit alone.
+           (special (and (not point) (not exponent)
+                         (member whole '("0" "1"))))
+           (kind (cond (special 'id)
                        ((or point exponent) 'float)
                        (t 'int))))
-      (tl-aldor-token--make :kind kind :text text :start start
+      (tl-aldor-token--make :kind kind :text (if special whole text)
+                            :start start
                             :end (tl-source-point source)))))
 
 (defun tl-aldor-lexer--string (source start)

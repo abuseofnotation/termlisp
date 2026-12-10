@@ -1701,15 +1701,19 @@ type in `(With TYPE ())`, an `Exit` below a non-sequence node is
 wrapped in a singleton `Sequence`, and a `Qualify` of an application
 moves onto its head.  Prefix operators (`is(T)`, `-$R(x)`) and bare
 qualified operators (`<$T`) are distinguished by whether an operand
-follows.  Every file in `aldor/lib/aldor/src` parses, and 1178 of the
-1190 files under `aldor/lib` do; the twelve that do not are scanner and
-layout error fixtures that the reference compiler also rejects.
+follows.  Every file in `aldor/lib/aldor/src` parses, and 1177 of the
+1190 files under `aldor/lib` do; the thirteen that do not are scanner
+and layout error fixtures that the reference compiler also rejects.
 
 The lowering still takes the `-Fabn` route because it reads inferred
 syme types, which the parse stage does not carry.  The parser therefore
 replaces the grammar but not yet macro expansion or the type-inference
 step; the oracle test compares against `aldor -Fap` on macro-free
 fixtures, and `TODO.md` records the remaining macro and inference work.
+Its five inferred-type dependencies are inventoried under B1 in
+`TODO.md`; each resolves a name to its written `Declare` or `Define`, so
+a scope pass plus alias lookup suffices and full inference is not
+required.
 
 The one-call entry point is the autoloaded
 
@@ -1885,7 +1889,9 @@ make compile   ; byte-compile
 make clean     ; remove .elc files
 ```
 
-The ERT suite lives on `dev` (`make test` there runs it; 921 tests).
+The ERT suite and the extra gates live on `dev`: `make test` runs the
+1138 tests, and `make gates` runs the byte-compile, checkdoc-baseline,
+reader, autoload-prefix and kind-oracle checks in one command.
 
 ## Scope
 
