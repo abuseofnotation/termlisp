@@ -1693,8 +1693,8 @@ includer: it expands `#include`, `#reinclude` and `#includeDir`, selects
 also applies the directives the reference handles after scanning: an
 active `#error` is fatal, `#quit` stops preprocessing, and
 `#library`/`#libraryDir` are validated and recorded (their archives are
-not loaded, which is the one semantic a parse-only front end cannot
-provide).  `termlisp-aldor-lexer.el` scans positioned tokens, turns
+not loaded, which a parse-only front end does not need).
+`termlisp-aldor-lexer.el` scans positioned tokens, turns
 `++`/`+++` lines into post- and pre-document tokens, and
 `termlisp-aldor-linear.el` replaces the indentation of `#pile` sections
 with the same `#settab`/`#backset`/`#backtab` markers as `linear.c`.
