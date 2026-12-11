@@ -291,6 +291,48 @@ at the file that includes it."
                                  4 12))))
         (delete-directory dir t)))))
 
+(ert-deftest tl-aldor-parse-error-message ()
+  "A parse error names the position, the expected token and the found one."
+  (let ((message
+         (condition-case err
+             (progn (tl-aldor-parse-string "x: Integer == )" "<t>") nil)
+           (termlisp-parse-error (error-message-string err)))))
+    (should message)
+    (should (string-match-p "<t>:1:14" message))
+    (should (string-match-p "expected an expression" message))
+    (should (string-match-p "got `)'" message))))
+
+(ert-deftest tl-aldor-parse-recovers-multiple-errors ()
+  "Top-level recovery reports every error and keeps the items that parse.
+The tree is the same shape `tl-aldor-parse-string' would build from the
+successful items, so a caller can report diagnostics and still inspect
+the program."
+  (let* ((result (tl-aldor-parse-errors
+                  "x: Integer == ;\ny: Integer == ;\nz: Integer == 1;"
+                  "<t>"))
+         (errors (nth 1 result)))
+    (should (= 2 (length errors)))
+    (should (string-match-p "<t>:1:14" (nth 0 errors)))
+    (should (string-match-p "<t>:2:14" (nth 1 errors)))
+    (should (equal (tl-aldor-parse-sexpr (nth 0 result))
+                   '(Define (Declare z Integer) \1)))))
+
+(ert-deftest tl-aldor-parse-recovers-inside-braces ()
+  "Recovery tracks braces, so the next top-level item is not swallowed."
+  (let* ((result (tl-aldor-parse-errors
+                  (concat "f(x: Integer): Integer == { y := ; y };\n"
+                          "g(): Integer == ;\n"
+                          "h(): Integer == 1;")
+                  "<t>"))
+         (errors (nth 1 result)))
+    (should (= 2 (length errors)))
+    (should (string-match-p "<t>:1:" (nth 0 errors)))
+    (should (string-match-p "<t>:2:" (nth 1 errors)))
+    (should (equal (tl-aldor-parse-sexpr (nth 0 result))
+                   '(Define (Declare h (Apply -> (Comma) Integer))
+                            (Lambda (Comma) Integer
+                                    (Label h \1)))))))
+
 (ert-deftest tl-aldor-parse-define ()
   "A definition becomes a Declare and a labelled Lambda."
   (should (equal (tl-aldor-parse-test--sexpr "f(x: Integer): Integer == x + 1")

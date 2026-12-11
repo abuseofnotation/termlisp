@@ -31,6 +31,8 @@
 (require 'cl-lib)
 (require 'pp)
 (require 'termlisp-abn)
+(require 'termlisp-aldor-parse)
+(require 'termlisp-aldor-scope)
 (require 'termlisp-types)
 (require 'termlisp-resolve)
 (require 'termlisp-verify)
@@ -804,6 +806,147 @@ raised record instead of being decided statically."
   (and (ignore-errors (tl-aldor-program-path) t)
        (file-directory-p (tl-aldor-fricas-algebra-dir))))
 
+(defvar tl-aldor--last-fallback-reason nil
+  "Why the most recent built-in compilation fell back to `-Fabn'.
+Nil means the built-in path succeeded (or was not used).")
+
+(defun tl-aldor--macro-free (node)
+  "Return NODE with compile-time macro definitions removed.
+`aldor -Fabn' runs `macEx' first, so its tree has no `Macro' nodes.
+The built-in parser keeps them for `-Fap' parity, but lowering must
+ignore them.  Dotted annotation pairs are copied untouched."
+  (cond
+   ((not (consp node)) node)
+   ((eq (car node) 'Macro) nil)
+   ((eq (car node) 'Id) node)
+   ((not (listp (cdr node))) node)
+   ((eq (car node) 'Sequence)
+    (apply #'tl-abn-node 'Sequence
+           (delq nil (mapcar #'tl-aldor--macro-free (cdr node)))))
+   (t (cons (car node)
+            (mapcar #'tl-aldor--macro-free (cdr node))))))
+
+(defun tl-aldor--builtin-global-names (tree)
+  "Return a hash table of the names TREE defines at top level."
+  (let ((names (make-hash-table :test #'eq)))
+    (cl-labels ((walk (node)
+                  (cond
+                   ((not (consp node)) nil)
+                   ((eq (car node) 'Define)
+                    (let ((decl (nth 1 node)))
+                      (when (tl-abn-node-p decl 'Declare)
+                        (let ((id (nth 1 decl)))
+                          (when (tl-abn-node-p id 'Id)
+                            (puthash (tl-abn-id-name id) t names)))))
+                    (walk (nth 2 node)))
+                   ((eq (car node) 'Id) nil)
+                   ((not (listp (cdr node))) nil)
+                   (t (mapc #'walk (cdr node))))))
+      (walk tree))
+    names))
+
+(defun tl-aldor--builtin-application-name (node)
+  "Return the head name of application NODE, or nil.
+A curried application is followed through its left spine."
+  (let ((head (and (tl-abn-node-p node 'Apply) (nth 1 node))))
+    (while (tl-abn-node-p head 'Apply)
+      (setq head (nth 1 head)))
+    (and (tl-abn-node-p head 'Id) (tl-abn-id-name head))))
+
+(defun tl-aldor--builtin-type-dependency (tree)
+  "Return (NAME . POSITION) for a node in TREE that needs a syme type.
+The built-in parser carries written declarations only, so an
+application of a variable that the file does not define (a record
+field, array index or higher-order parameter) cannot be classified
+without guessing.  Those are refused by name and position instead."
+  (let ((globals (tl-aldor--builtin-global-names tree))
+        (found nil))
+    (cl-labels ((walk (node)
+                  (when (and (consp node) (not found))
+                    (cond
+                     ((eq (car node) 'Id) nil)
+                     ((not (listp (cdr node))) nil)
+                     ;; Declarations and types are not expressions; a
+                     ;; type constructor such as `->' is not an
+                     ;; application the lowerer must classify.
+                     ((eq (car node) 'Declare) (walk (nth 1 node)))
+                     ;; A `With' base is a type, not an expression; its
+                     ;; `within' half holds the declarations to check.
+                     ((eq (car node) 'With) (walk (nth 2 node)))
+                     ((memq (car node) '(Import Inline))
+                      (walk (nth 1 node)))
+                     ((eq (car node) 'Export)
+                      (walk (nth 1 node))
+                      (walk (nth 2 node))
+                      (walk (nth 3 node)))
+                     ((eq (car node) 'Add) (walk (nth 2 node)))
+                     ((tl-abn-node-p node 'Apply)
+                      (let* ((name (tl-aldor--builtin-application-name node))
+                             (id (let ((head (nth 1 node)))
+                                   (while (tl-abn-node-p head 'Apply)
+                                     (setq head (nth 1 head)))
+                                   head)))
+                        (when (and name
+                                   (not (gethash name globals))
+                                   (not (assoc (symbol-name name)
+                                               tl-aldor--ops))
+                                   (not (memq name
+                                              '(bracket union case and or not)))
+                                   (not (and (tl-abn-node-p id 'Id)
+                                             (cdr (assq 'type
+                                                        (tl-abn-id-syme id))))))
+                          (setq found (cons name
+                                            (and (tl-abn-node-p id 'Id)
+                                                 (tl-aldor--node-position
+                                                  id))))))
+                      (mapc #'walk (cdr node)))
+                     (t (mapc #'walk (cdr node)))))))
+      (walk tree))
+    found))
+
+(defun tl-aldor--lower-builtin-file (as-file library)
+  "Lower AS-FILE through the built-in parser for LIBRARY.
+The parser supplies written declarations, not inferred syme types, so
+applications that need one are refused by name and position;
+`:fallback' retries the reference compiler when that happens."
+  (let* ((fricas (equal library "fricas"))
+         (include-dirs (and fricas
+                            (list (tl-aldor-fricas-algebra-dir))))
+         (tree (tl-aldor-scope-annotate
+                (tl-aldor--macro-free
+                 (tl-aldor-parse-file as-file include-dirs))))
+         (dependency (tl-aldor--builtin-type-dependency tree)))
+    (when dependency
+      (let ((pos (cdr dependency)))
+        (signal 'termlisp-aldor-error
+                (list (format "Application of |%s|%s needs an inferred syme type; use `:parser reference' or `:fallback'"
+                              (car dependency)
+                              (if pos
+                                  (format " at %s"
+                                          (tl-source-position-string pos))
+                                ""))))))
+    (tl-aldor-source (tl-aldor-lower
+                      (tl-abn--make :tree tree)))))
+
+(defun tl-aldor--compile-reference (as-file library output byte-compile)
+  "Compile AS-FILE with `aldor -Fabn' and return the Lisp source.
+LIBRARY is passed to the linker; OUTPUT and BYTE-COMPILE mirror the
+options of `tl-aldor-compile-file'."
+  (let ((abn-file (make-temp-file "termlisp-aldor-" nil ".abn")))
+    (unwind-protect
+        (progn
+          (tl-aldor--run-compiler as-file abn-file library)
+          (let ((source (tl-aldor-source
+                         (tl-aldor-lower-abn-file abn-file))))
+            (when output
+              (with-temp-file output
+                (insert source))
+              (when byte-compile
+                (byte-compile-file output)))
+            source))
+      (when (file-exists-p abn-file)
+        (delete-file abn-file)))))
+
 ;;;###autoload
 (defun tl-aldor-compile-file (as-file &rest opts)
   "Compile Aldor AS-FILE to Emacs Lisp.
@@ -811,27 +954,49 @@ Options plist:
   :output FILE       write the generated source to FILE
   :byte-compile     also byte-compile the output (requires :output)
   :library NAME     Aldor library to link (default \"fricas\")
+  :parser SYMBOL    `reference' (default) for `aldor -Fabn', or
+                    `builtin' for prep, lex, layout, parse and lower
+  :fallback BOOL    when non-nil (the default for `builtin'), retry the
+                    reference compiler after a built-in failure and
+                    record the cause in `tl-aldor--last-fallback-reason'
 Return the generated Emacs Lisp source string."
   (let ((output (plist-get opts :output))
         (byte-compile (plist-get opts :byte-compile))
-        (library (or (plist-get opts :library) "fricas")))
+        (library (or (plist-get opts :library) "fricas"))
+        (parser (or (plist-get opts :parser) 'reference))
+        (fallback (plist-get opts :fallback)))
+    (unless (memq parser '(reference builtin))
+      (signal 'termlisp-aldor-error
+              (list (format "Unknown :parser %S (use `reference' or `builtin')"
+                            parser))))
     (when (and byte-compile (not output))
       (signal 'termlisp-aldor-error
               '(":byte-compile requires :output")))
-    (let ((abn-file (make-temp-file "termlisp-aldor-" nil ".abn")))
-      (unwind-protect
-          (progn
-            (tl-aldor--run-compiler as-file abn-file library)
-            (let ((source (tl-aldor-source
-                           (tl-aldor-lower-abn-file abn-file))))
-              (when output
-                (with-temp-file output
-                  (insert source))
-                (when byte-compile
-                  (byte-compile-file output)))
-              source))
-        (when (file-exists-p abn-file)
-          (delete-file abn-file))))))
+    (if (eq parser 'reference)
+        (progn
+          (setq tl-aldor--last-fallback-reason nil)
+          (tl-aldor--compile-reference as-file library output byte-compile))
+      (let ((fallback (if (plist-member opts :fallback) fallback t)))
+        (condition-case err
+            (progn
+              (setq tl-aldor--last-fallback-reason nil)
+              (let ((source (tl-aldor--lower-builtin-file as-file library)))
+                (when output
+                  (with-temp-file output
+                    (insert source))
+                  (when byte-compile
+                    (byte-compile-file output)))
+                source))
+          (error
+           (let ((reason (error-message-string err)))
+             (if (not fallback)
+                 (signal (car err) (cdr err))
+               (setq tl-aldor--last-fallback-reason reason)
+               (when tl-aldor-verbose
+                 (message "Built-in parser failed: %s; falling back to -Fabn"
+                          reason))
+               (tl-aldor--compile-reference
+                as-file library output byte-compile)))))))))
 
 (defun tl-aldor--run-compiler (as-file abn-file &optional library)
   "Run the Aldor compiler on AS-FILE, producing ABN-FILE.

@@ -1678,11 +1678,18 @@ rather than in the emitter.
 
 ### The Aldor front end
 
-The pipeline is
+The reference pipeline is
 
 ```
 .as --aldor -Fabn--> .abn --tl-abn-read-file--> ABN tree
     --tl-aldor-lower--> termlisp IR --tl-emit-program--> Lisp forms
+```
+
+and the in-process path, selected with `:parser 'builtin`, is
+
+```
+.as --prep--> --lex--> --layout--> --parse--> tree
+    --tl-aldor-scope-annotate--> ABN --tl-aldor-lower--> IR --> Lisp
 ```
 
 A built-in front end now covers the text, lexical and grammatical stages
@@ -1717,15 +1724,74 @@ and layout error fixtures that the reference compiler also rejects, plus
 the `debuglib` sources whose active `#else` branch reaches `#error`
 under the default options.
 
-The lowering still takes the `-Fabn` route because it reads inferred
-syme types, which the parse stage does not carry.  The parser therefore
-replaces the grammar but not yet macro expansion or the type-inference
-step; the oracle test compares against `aldor -Fap` on macro-free
-fixtures, and `TODO.md` records the remaining macro and inference work.
-Its five inferred-type dependencies are inventoried under B1 in
-`TODO.md`; each resolves a name to its written `Declare` or `Define`, so
-a scope pass plus alias lookup suffices and full inference is not
-required.
+The lowering also reads syme types, which `-Fap` does not carry.  The
+`builtin` path runs `termlisp-aldor-scope.el` between parsing and
+lowering: it splices the declarations the source actually writes
+(parameters, locals, top-level definitions and type aliases) into each
+`Id`, which covers the five lowering sites inventoried under B1 in
+`TODO.md`.  It does not infer types or expand macros, so an application
+whose head has no written type (a record field, an array index, a
+higher-order parameter, a lambda-bound value) is refused by name and
+position rather than guessed.  With `:fallback t`, the reference
+`-Fabn` compiler then runs and `tl-aldor--last-fallback-reason` records
+why.  The oracle test compares the built-in and reference lowerings on
+macro-free fixtures; `TODO.md` records the remaining macro and
+inference work.
+
+#### Using the parse front end
+
+The stages are usable one at a time:
+
+```elisp
+;; Positioned tokens, including the final `eof' token.
+(tl-aldor-tokenize "x: Integer == 1;" "<stdin>")
+
+;; Preprocess (includes, asserts, `#line'), lex, lay out and parse a file.
+(tl-aldor-parse-file "/path/to/file.as"
+                     (list (tl-aldor-fricas-algebra-dir)))
+
+;; Parse a string; the tree carries positions and annotations.
+(tl-aldor-parse-string "#pile\nf(): Integer == 1\n" "<stdin>")
+
+;; The same tree in the unannotated `aldor -Fap' s-expression shape.
+(tl-aldor-parse-sexpr
+ (tl-aldor-parse-string "x: Integer == 1;" "<stdin>"))
+
+;; Recover after several errors instead of stopping at the first.
+(let ((result (tl-aldor-parse-errors "x: Integer == ;\ny: == 1;" "<stdin>")))
+  (list (tl-aldor-parse-sexpr (nth 0 result))   ; items that parsed
+        (nth 1 result)))                        ; FILE:LINE:COL messages
+```
+
+`tl-aldor-parse-string` signals `termlisp-parse-error` at the first
+error; `tl-aldor-parse-errors` returns `(TREE ERRORS)` and keeps the
+top-level items that did parse.  Recovery tracks parentheses, brackets,
+braces and `#settab`, so a later top-level item is not swallowed by an
+unclosed opener.  A lexical or preprocessing failure still signals,
+because recovery needs a token stream.
+
+`tl-aldor-compile-file` selects the lowerer with `:parser`:
+
+```elisp
+(tl-aldor-compile-file "file.as" :parser 'reference) ; default, `-Fabn'
+(tl-aldor-compile-file "file.as" :parser 'builtin)   ; in process
+(tl-aldor-compile-file "file.as" :parser 'builtin :fallback nil)
+```
+
+The built-in path needs no `aldor` executable for the stages it covers;
+the reference path and any fallback still need `aldor` and a FriCAS
+algebra directory (`tl-aldor-available-p` reports both).  Neither path
+loads `#library` archives, expands macros, or recovers inferred types
+that the source never wrote; those are named limits rather than silent
+approximations.
+
+On `dev`, `make bench` parses a generated source and prints token and
+parse times so a change can be compared with the recorded run: 43,000
+definitions
+(1.21 MB) tokenised in 20.3 s and parsed in 31.3 s, 51.6 s in total.
+The ERT suite keeps a smaller parse under a generous time bound so a
+quadratic regression fails even when the numbers are not checked by
+hand.
 
 The one-call entry point is the autoloaded
 
@@ -1901,9 +1967,10 @@ make compile   ; byte-compile
 make clean     ; remove .elc files
 ```
 
-The ERT suite and the extra gates live on `dev`: `make test` runs the
-1138 tests, and `make gates` runs the byte-compile, checkdoc-baseline,
-reader, autoload-prefix and kind-oracle checks in one command.
+The ERT suite, the extra gates and the benchmark live on `dev`: `make
+test` runs the 1162 tests, `make gates` runs the byte-compile,
+checkdoc-baseline, reader, autoload-prefix and kind-oracle checks in one
+command, and `make bench` prints parse throughput.
 
 ## Scope
 

@@ -3,14 +3,16 @@
 This is the project's non-code record: the gates a change must hold, the
 decisions that are settled, and a compact summary of the work that brought
 the tree here.  The long round-by-round narratives live in git history.
-Nothing is scheduled at the moment, so the TODO is empty by design; new
-work should be added below the decisions with its acceptance criteria.
+The open items are the macro-expansion and full-inference halves of the
+front-end plan; everything else is implemented and pinned by the gates
+below.  New work should be added beside them with its acceptance
+criteria.
 
 ## Standing gates
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1138/1138.
+- `make test` — the full ERT suite, currently 1162/1162.
 - `make gates` — the remaining gates in one command: 0 byte-compile
   warnings, no new normalized checkdoc warning against
   `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
@@ -303,7 +305,46 @@ criterion.
    byte-compiles the files it accepts; `make test` and `make compile`
    stay green.
 
-### Inventory: the lowering's inferred-type dependencies (B1)
+### Status at 2026-12-11
+
+The text, layout and grammar tracks (A) are complete.  The in-process
+compilation path is also implemented: `tl-aldor-compile-file` accepts
+`:parser 'builtin`, runs prep, lex, layout, parse, the written-declaration
+scope pass (`termlisp-aldor-scope.el`), lower and emit, and retries
+`-Fabn` under `:fallback`, recording the first failure in
+`tl-aldor--last-fallback-reason`.  The built-in and reference lowerings
+are compared on macro-free fixtures, including an `#include "fricas"`
+header; the parse oracle remains `aldor -Fap`.
+
+What is still open, and why:
+
+- **B2 -- macro expansion.**  The parser produces `Macro`, `MDefine` and
+  `MLambda` shapes, and `tl-aldor--macro-free` removes macro
+  *definitions* before lowering, matching `macEx`'s removal.  Uses are
+  not expanded: `==>`/`+->` substitution, capture avoidance and macros
+  reached through included headers or `.ao` archives remain to do.
+  A macro use therefore either lowers as an ordinary call or is refused;
+  the `:fallback` path is the supported answer.
+- **B3 -- type inference.**  The scope pass recovers written `Declare`,
+  parameter, local and top-level types and splices them into `Id` symes.
+  It does not unify expressions, infer lambda or field types, or rebuild
+  exporter/original links.  An application whose head has no written
+  type is refused by name and position (`tl-aldor--builtin-type-dependency`),
+  never guessed.
+- **B5 -- full differential corpus.**  Comparing every lowered file needs
+  the `.ao` archives, which a parse-only front end does not load, and
+  macro expansion (B2).  Only macro-free fixtures can be compared now.
+- **C1/C2 -- full binding and inference.**  The same scope/type limits;
+  `import from`, qualified `D.op` and parameterized domain instantiation
+  are resolved by the reference compiler, not by the parse front end.
+- **C5 -- corpus lowering target.**  The corpus harness currently
+  parses (1160 of 1190 files, with the reference-rejected thirty
+  accounted for); it does not yet lower and byte-compile the accepted
+  files as a separate target.
+
+The property suite (token spans, token roundtrip, parse idempotence, a
+seeded punctuation fuzz) and the parse-time guard run under `make test`;
+`make bench` prints the recorded 1.21 MB measurement.
 
 Replacing `aldor -Fabn` with a built-in parser requires more than a
 tree: the lowering also reads inferred syme types.  All five sites call

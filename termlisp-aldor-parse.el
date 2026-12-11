@@ -334,6 +334,34 @@ trailing newline per line, as `docNewFrList' does."
 
 ;;; Top-level structure
 
+(defun tl-aldor-parse--labeled-item (parser)
+  "Parse one Labeled item and its separator from PARSER.
+Return a cons whose car is the item and whose cdr is non-nil when a
+semicolon followed it.  Documents before and after the item are
+attached exactly as `abnDocumented' expects."
+  (let* ((pre (tl-aldor-parse--doc-list parser 'predoc))
+         (item (tl-aldor-parse--labeled parser))
+         (post (tl-aldor-parse--doc-list parser 'postdoc))
+         (item (tl-aldor-parse--document item pre))
+         (item (tl-aldor-parse--document item post))
+         (semicolon (tl-aldor-parse--at-op-p parser ";")))
+    (when semicolon
+      (tl-aldor-parse--advance parser)
+      ;; `CurlyContentA' allows one more post-document after the
+      ;; semicolon, in addition to `CurlyContentB's post-document.
+      (setq item (tl-aldor-parse--document
+                  item (tl-aldor-parse--doc-list parser 'postdoc))))
+    (cons item semicolon)))
+
+(defun tl-aldor-parse--sequence-of (items empty)
+  "Return ITEMS as one node, honouring EMPTY for an empty sequence."
+  (cond ((null items)
+         (if empty
+             (tl-aldor-parse--node 'Sequence)
+           (tl-aldor-parse--node 'Nothing)))
+        ((null (cdr items)) (car items))
+        (t (apply #'tl-aldor-parse--node 'Sequence items))))
+
 (defun tl-aldor-parse--labeled-sequence (parser terminator empty)
   "Parse Labeled TERMINATOR items from PARSER.
 TERMINATOR is an operator spelling that ends the sequence, or nil for
@@ -347,27 +375,91 @@ end of input.  When EMPTY is non-nil an empty sequence is the node
        ((and terminator (tl-aldor-parse--at-op-p parser terminator))
         (setq done t))
        (t
-        (let* ((pre (tl-aldor-parse--doc-list parser 'predoc))
-               (item (tl-aldor-parse--labeled parser))
-               (post (tl-aldor-parse--doc-list parser 'postdoc))
-               (item (tl-aldor-parse--document item pre))
-               (item (tl-aldor-parse--document item post))
-               (semicolon (tl-aldor-parse--at-op-p parser ";")))
-          (when semicolon
-            (tl-aldor-parse--advance parser)
-            ;; `CurlyContentA' allows one more post-document after the
-            ;; semicolon, in addition to `CurlyContentB's post-document.
-            (setq item (tl-aldor-parse--document
-                        item (tl-aldor-parse--doc-list parser 'postdoc))))
-          (push item items)
-          (unless semicolon (setq done t))))))
-    (setq items (nreverse items))
-    (cond ((null items)
-           (if empty
-               (tl-aldor-parse--node 'Sequence)
-             (tl-aldor-parse--node 'Nothing)))
-          ((null (cdr items)) (car items))
-          (t (apply #'tl-aldor-parse--node 'Sequence items)))))
+        (let ((entry (tl-aldor-parse--labeled-item parser)))
+          (push (car entry) items)
+          (unless (cdr entry) (setq done t))))))
+    (tl-aldor-parse--sequence-of (nreverse items) empty)))
+
+(defun tl-aldor-parse--bracket-delta (token)
+  "Return the nesting change caused by TOKEN."
+  (pcase (tl-aldor-token-kind token)
+    ('op (pcase (tl-aldor-token-text token)
+           ((or "(" "[" "{") 1)
+           ((or ")" "]" "}") -1)
+           (_ 0)))
+    ('sys (pcase (tl-aldor-token-text token)
+            ("#settab" 1)
+            ("#backtab" -1)
+            (_ 0)))
+    (_ 0)))
+
+(defun tl-aldor-parse--depth-from (parser start)
+  "Return the bracket depth between token START and PARSER's position."
+  (let ((depth 0)
+        (tokens (tl-aldor-parser-tokens parser))
+        (i start))
+    (while (< i (tl-aldor-parser-index parser))
+      (setq depth (max 0 (+ depth
+                            (tl-aldor-parse--bracket-delta (aref tokens i)))))
+      (setq i (1+ i)))
+    depth))
+
+(defun tl-aldor-parse--recover (parser start)
+  "Skip PARSER past the failed item that began at token START.
+The depth seen from START tells a top-level semicolon from one inside
+the braces or pile that the failed item opened."
+  (let ((depth (tl-aldor-parse--depth-from parser start))
+        (done nil))
+    (while (not done)
+      (cond
+       ((tl-aldor-parse--eof-p parser) (setq done t))
+       ((and (zerop depth) (tl-aldor-parse--at-op-p parser ";"))
+        (tl-aldor-parse--advance parser)
+        (setq done t))
+       ((and (zerop depth) (tl-aldor-parse--at-sys-p parser "#backtab"))
+        (setq done t))
+       (t
+        (let ((token (tl-aldor-parse--token parser)))
+          (setq depth (max 0 (+ depth
+                                (tl-aldor-parse--bracket-delta token))))
+          (tl-aldor-parse--advance parser)))))))
+
+(defun tl-aldor-parse-errors (string &optional file)
+  "Parse STRING as an Aldor program, collecting top-level errors.
+Return (TREE ERRORS): TREE is the recovered annotated tree, built from
+the items that parsed, and ERRORS is a list of messages in source
+order.  Each message carries `FILE:LINE:COLUMN', the expected token
+and the token actually found, because it goes through
+`tl-aldor-parse--error'.  A lexer or preprocessor failure still
+signals, since recovery only has tokens to work with."
+  (let* ((tokens (tl-aldor-parse--layout (tl-aldor-tokenize string file)))
+         (parser (tl-aldor-parser--make :tokens tokens))
+         (items nil)
+         (errors nil)
+         (done nil))
+    (while (not done)
+      (cond
+       ((tl-aldor-parse--eof-p parser) (setq done t))
+       ((tl-aldor-parse--at-sys-p parser "#backtab")
+        (tl-aldor-parse--advance parser))
+       (t
+        (let ((start (tl-aldor-parser-index parser)))
+          (condition-case err
+              (let ((entry (tl-aldor-parse--labeled-item parser)))
+                (push (car entry) items)
+                ;; The reference grammar ends a top-level program at an
+                ;; item without a semicolon, as `labeled-sequence' does.
+                (unless (cdr entry) (setq done t)))
+            (termlisp-parse-error
+             (push (error-message-string err) errors)
+             (when (= (tl-aldor-parser-index parser) start)
+               ;; The failure was at the very first token; consume it so
+               ;; recovery always makes progress.
+               (tl-aldor-parse--advance parser))
+             (tl-aldor-parse--recover parser start)))))))
+    (list (tl-aldor-parse--normalize
+           (tl-aldor-parse--sequence-of (nreverse items) t))
+          (nreverse errors))))
 
 (defun tl-aldor-parse--starts-labeled-p (parser &optional offset)
   "Return non-nil when PARSER's token OFFSET can start a Labeled item."

@@ -2,7 +2,7 @@ EMACS ?= emacs
 
 LOAD_PATH = -L . -L test
 
-.PHONY: test compile gates clean
+.PHONY: test compile gates bench clean
 
 test: clean
 	$(EMACS) -Q --batch $(LOAD_PATH) -l test/aldor-test.el \
@@ -19,6 +19,11 @@ gates: clean
 	$(EMACS) -Q --batch $(LOAD_PATH) -l test/gates.el loaddefs
 	$(EMACS) -Q --batch $(LOAD_PATH) -l test/aldor-test.el \
 	  --eval '(ert-run-tests-batch-and-exit "tl-kind-preserve-oracle-buckets-the-prelude-rules")'
+
+# Parse throughput is not a pass/fail gate; this target prints the
+# numbers README.md records so a regression can be seen directly.
+bench:
+	$(EMACS) -Q --batch $(LOAD_PATH) -l test/aldor-bench.el
 
 compile: clean
 	$(EMACS) -Q --batch $(LOAD_PATH) -f batch-byte-compile termlisp*.el

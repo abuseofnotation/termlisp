@@ -80,6 +80,7 @@
 (require 'termlisp-aldor-lexer)
 (require 'termlisp-aldor-linear)
 (require 'termlisp-aldor-parse)
+(require 'termlisp-aldor-scope)
 (require 'termlisp-emit)
 (require 'termlisp-verify)
 (require 'termlisp-aldor)
