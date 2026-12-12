@@ -1700,7 +1700,7 @@ includer: it expands `#include`, `#reinclude` and `#includeDir`, selects
 also applies the directives the reference handles after scanning: an
 active `#error` is fatal, `#quit` stops preprocessing, and
 `#library`/`#libraryDir` are validated and recorded (their archives are
-not loaded, which a parse-only front end does not need).
+not loaded, which this front end does not need for source-defined names).
 `termlisp-aldor-lexer.el` scans positioned tokens, turns
 `++`/`+++` lines into post- and pre-document tokens, and
 `termlisp-aldor-linear.el` replaces the indentation of `#pile` sections
@@ -1725,18 +1725,25 @@ the `debuglib` sources whose active `#else` branch reaches `#error`
 under the default options.
 
 The lowering also reads syme types, which `-Fap` does not carry.  The
-`builtin` path runs `termlisp-aldor-scope.el` between parsing and
-lowering: it splices the declarations the source actually writes
+`builtin` path expands macros with `termlisp-aldor-macro.el` and runs
+`termlisp-aldor-scope.el` between parsing and lowering.  Expansion
+follows `macex.c`: `macro`/`MDefine`/`MLambda` definitions are removed,
+`==>` definitions (including the curried form) are normalised by
+beheading the left-hand side, parameters are alpha-converted, and uses
+are substituted in source order, including macros from included files.
+The scope pass then splices the declarations the source actually writes
 (parameters, locals, top-level definitions and type aliases) into each
-`Id`, which covers the five lowering sites inventoried under B1 in
-`TODO.md`.  It does not infer types or expand macros, so an application
-whose head has no written type (a record field, an array index, a
-higher-order parameter, a lambda-bound value) is refused by name and
-position rather than guessed.  With `:fallback t`, the reference
-`-Fabn` compiler then runs and `tl-aldor--last-fallback-reason` records
-why.  The oracle test compares the built-in and reference lowerings on
-macro-free fixtures; `TODO.md` records the remaining macro and
-inference work.
+`Id`, and records the expression types the lowering reads: a `+->`
+lambda, the result of an application whose head has an arrow type, and
+a bracket value whose binding declares a `Record` or `Union`.
+Together these cover the five lowering sites inventoried under B1 in
+`TODO.md`.  General unification is still out of scope, so an application
+whose head has no recoverable type is refused by name and position
+rather than guessed.  With `:fallback t`, the reference `-Fabn`
+compiler then runs and `tl-aldor--last-fallback-reason` records why.
+The oracle test compares the built-in and reference lowerings on
+fixtures with and without macros; `TODO.md` records the remaining
+archive and inference work.
 
 #### Using the parse front end
 
@@ -1781,8 +1788,9 @@ because recovery needs a token stream.
 The built-in path needs no `aldor` executable for the stages it covers;
 the reference path and any fallback still need `aldor` and a FriCAS
 algebra directory (`tl-aldor-available-p` reports both).  Neither path
-loads `#library` archives, expands macros, or recovers inferred types
-that the source never wrote; those are named limits rather than silent
+loads `#library` archives; the built-in path expands source macros but
+does not recover a type that neither the source nor its expression
+shape supplies.  Those are named limits rather than silent
 approximations.
 
 On `dev`, `make bench` parses a generated source and prints token and
@@ -1968,7 +1976,7 @@ make clean     ; remove .elc files
 ```
 
 The ERT suite, the extra gates and the benchmark live on `dev`: `make
-test` runs the 1162 tests, `make gates` runs the byte-compile,
+test` runs the 1186 tests, `make gates` runs the byte-compile,
 checkdoc-baseline, reader, autoload-prefix and kind-oracle checks in one
 command, and `make bench` prints parse throughput.
 

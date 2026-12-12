@@ -371,12 +371,11 @@ base; `define' normalises away."
   (should (equal (tl-aldor-parse-test--sexpr "fix fx") '(Fix fx)))
   (should (equal (tl-aldor-parse-test--sexpr "define D: with { a: Integer }")
                  '(Declare D (With nil (Declare a Integer)))))
-  ;; A macro is expanded away before `-Fap', so its node is pinned here
-  ;; rather than by the oracle.
-  (should (equal (tl-aldor-parse-test--sexpr "macro m == x")
-                 '(Macro (Define m x))))
+  ;; A macro is expanded away before `-Fap', so its node reduces to
+  ;; the `Nothing' placeholder the reference prints as `()'.
+  (should (equal (tl-aldor-parse-test--sexpr "macro m == x") nil))
   (should (equal (tl-aldor-parse-test--sexpr "macro { m == x; n == y }")
-                 '(Macro (Sequence (Define m x) (Define n y))))))
+                 '(Sequence nil nil))))
 
 (ert-deftest tl-aldor-parse-curried-define ()
   "Curried arguments nest Lambdas and arrow types left to right."
@@ -555,7 +554,25 @@ the parser builds first."
     "+++ first line\n+++ second line\nf: Integer == 1;\n"
     "C: Category == with { a: Integer ++ doc for a\n; b: Integer; }\n"
     "#pile\n+++ doc\nf: Integer == 3\ng: Integer == 4\n"
-    "#pile\nf: Integer == 3 ++ doc for f\ng: Integer == 4\n"))
+    "#pile\nf: Integer == 3 ++ doc for f\ng: Integer == 4\n"
+    ;; Macro expansion, as `macEx' performs it before `-Fap'.
+    "macro m == 5;\nf(): Integer == m;\n"
+    "macro inc(x) == x + 1;\nf(): Integer == inc 2;\n"
+    "macro { m == 1; n == 2 };\nf(): Integer == m + n;\n"
+    "macro m == 1;\nmacro n == m + 1;\nf(): Integer == n;\n"
+    "macro twice == (x + x where x == 3);\nf(): Integer == twice;\n"
+    "macro id(x) == x;\nf(): Integer == id 5;\n"
+    "macro m == inc(inc 1);\nmacro inc(x) == x + 1;\nf(): Integer == m;\n"
+    "macro f(x) == x + 1;\ng(a: Integer): Integer == f(f a);\n"
+    "macro a(x) == b x;\nmacro b(x) == x + 1;\nf(): Integer == a 3;\n"
+    ;; `==>' defines a macro too, including the curried form.
+    "Rep ==> Integer;\nx: Rep == 3;\n"
+    "f(x) ==> x + 1;\ng(): Integer == f 2;\n"
+    "f(a)(b) ==> a + b;\ng(): Integer == f(1)(2);\n"
+    ;; Macro bodies may build local definitions and where blocks.
+    "macro f(x) == (x + 1 where { y == x; z == y });\nh(): Integer == f 2;\n"
+    "macro f(x) == (g(y: Integer): Integer == y + x);\nh(): Integer == { f 1; g 2 };\n"
+    "macro f(x) == x + x;\nh(): Integer == f(1 + 2);\n"))
 
 (ert-deftest tl-aldor-parse-matches-aldor-fap ()
   "Every fixture parses to the tree `aldor -Fap' writes."

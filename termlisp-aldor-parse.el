@@ -34,6 +34,7 @@
 (require 'termlisp-abn)
 (require 'termlisp-aldor-lexer)
 (require 'termlisp-aldor-linear)
+(require 'termlisp-aldor-macro)
 
 ;;; Parser state
 
@@ -556,13 +557,73 @@ WHAT)', then moves a bare identifier or application into the base, so
    (t
     (tl-aldor-parse--node 'With (tl-aldor-parse--node 'Nothing) what))))
 
+(defun tl-aldor-parse--macro-params (params)
+  "Return PARAMS as the Comma of Ids an MLambda carries.
+A parameter Declare loses its type, as `abnMLambda' does."
+  (let ((items (cond ((tl-abn-node-p params 'Comma) (cdr params))
+                     ((or (tl-abn-node-p params 'Id)
+                          (tl-abn-node-p params 'Declare))
+                      (list params))
+                     ((consp params) params)
+                     (t nil))))
+    (apply #'tl-aldor-parse--node
+           'Comma
+           (mapcar (lambda (param)
+                     (cond
+                      ((tl-abn-node-p param 'Declare) (nth 1 param))
+                      ((tl-abn-node-p param 'Id) param)
+                      (t param)))
+                   items))))
+
+(defun tl-aldor-parse--macro-lambda (node)
+  "Return Lambda NODE as the MLambda shape `abnMLambda' builds."
+  (if (tl-abn-node-p node 'Lambda)
+      (let ((params (tl-aldor-parse--macro-params (nth 1 node)))
+            (body (nth 3 node)))
+        (tl-aldor-parse--node
+         'MLambda params
+         (if (tl-abn-node-p body 'Lambda)
+             (tl-aldor-parse--macro-lambda body)
+           body)))
+    node))
+
+(defun tl-aldor-parse--macro-define (node)
+  "Return Define NODE as the MDefine/MLambda pair `abnMDefine' builds."
+  (let* ((lhs (nth 1 node))
+         (target (if (tl-abn-node-p lhs 'Declare) (nth 1 lhs) lhs))
+         (rhs (nth 2 node)))
+    (tl-aldor-parse--node 'MDefine target
+                          (if (tl-abn-node-p rhs 'Lambda)
+                              (tl-aldor-parse--macro-lambda rhs)
+                            rhs))))
+
+(defun tl-aldor-parse--macro-node (expr)
+  "Return the `abnMacro' normal form of macro body EXPR.
+A block becomes a Sequence of Macro nodes, a definition becomes
+MDefine, a lambda becomes MLambda, and a where keeps its context around
+the normalised expression."
+  (while (and (consp expr) (eq (car expr) 'Paren))
+    (setq expr (nth 1 expr)))
+  (cond
+   ((tl-abn-node-p expr 'Lambda)
+    (tl-aldor-parse--macro-lambda expr))
+   ((tl-abn-node-p expr 'Define)
+    (tl-aldor-parse--macro-define expr))
+   ((tl-abn-node-p expr 'Sequence)
+    (apply #'tl-aldor-parse--node 'Sequence
+           (mapcar #'tl-aldor-parse--macro-node (cdr expr))))
+   ((tl-abn-node-p expr 'Where)
+    (tl-aldor-parse--node 'Where (nth 1 expr)
+                          (tl-aldor-parse--macro-node (nth 2 expr))))
+   (t (tl-aldor-parse--node 'Macro expr))))
+
 (defun tl-aldor-parse--declaration (parser)
   "Parse a Declaration from PARSER."
   (let ((keyword (tl-aldor-parse--text parser)))
     (tl-aldor-parse--advance parser)
     (cond
      ((equal keyword "macro")
-      (tl-aldor-parse--node 'Macro (tl-aldor-parse--macro-body parser)))
+      (tl-aldor-parse--macro-node (tl-aldor-parse--macro-body parser)))
      ((equal keyword "extend")
       (tl-aldor-parse--node 'Extend (tl-aldor-parse--sig parser)))
      ((equal keyword "local")
@@ -1565,8 +1626,10 @@ INCLUDE-DIRS and ASSERTS are passed to `tl-aldor-preprocess-file'."
 
 (defun tl-aldor-parse-sexpr (node)
   "Return NODE in the unannotated s-expression shape `aldor -Fap' writes.
-Id nodes become symbols, `Nothing' becomes nil, and the remaining nodes
+Macros are expanded first, as `-Fap' prints the post-`macEx' tree.  Id
+nodes become symbols, `Nothing' becomes nil, and the remaining nodes
 keep their tag and arguments."
+  (setq node (tl-aldor-macro-expand node))
   (cond
    ((tl-abn-node-p node 'Id) (tl-abn-id-name node))
    ((tl-abn-node-p node 'Nothing) nil)

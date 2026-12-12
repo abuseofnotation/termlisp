@@ -3,16 +3,17 @@
 This is the project's non-code record: the gates a change must hold, the
 decisions that are settled, and a compact summary of the work that brought
 the tree here.  The long round-by-round narratives live in git history.
-The open items are the macro-expansion and full-inference halves of the
-front-end plan; everything else is implemented and pinned by the gates
-below.  New work should be added beside them with its acceptance
-criteria.
+The source-level macro expansion and written-type halves of the
+front-end plan are implemented; what remains is archive-backed binding,
+general unification and the corpus lowering target.  Everything landed
+is pinned by the gates below.  New work should be added beside the open
+items with its acceptance criteria.
 
 ## Standing gates
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1162/1162.
+- `make test` — the full ERT suite, currently 1186/1186.
 - `make gates` — the remaining gates in one command: 0 byte-compile
   warnings, no new normalized checkdoc warning against
   `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
@@ -305,38 +306,47 @@ criterion.
    byte-compiles the files it accepts; `make test` and `make compile`
    stay green.
 
-### Status at 2026-12-11
+### Status at 2026-12-12
 
 The text, layout and grammar tracks (A) are complete.  The in-process
 compilation path is also implemented: `tl-aldor-compile-file` accepts
-`:parser 'builtin`, runs prep, lex, layout, parse, the written-declaration
+`:parser 'builtin`, runs prep, lex, layout, parse, macro expansion, the
 scope pass (`termlisp-aldor-scope.el`), lower and emit, and retries
 `-Fabn` under `:fallback`, recording the first failure in
 `tl-aldor--last-fallback-reason`.  The built-in and reference lowerings
-are compared on macro-free fixtures, including an `#include "fricas"`
-header; the parse oracle remains `aldor -Fap`.
+are compared on fixtures with and without macros, including an
+`#include "fricas"` header and macros defined in an included file; the
+parse oracle remains `aldor -Fap`.
 
-What is still open, and why:
+Status of the B and C tracks:
 
-- **B2 -- macro expansion.**  The parser produces `Macro`, `MDefine` and
-  `MLambda` shapes, and `tl-aldor--macro-free` removes macro
-  *definitions* before lowering, matching `macEx`'s removal.  Uses are
-  not expanded: `==>`/`+->` substitution, capture avoidance and macros
-  reached through included headers or `.ao` archives remain to do.
-  A macro use therefore either lowers as an ordinary call or is refused;
-  the `:fallback` path is the supported answer.
+- **B2 -- macro expansion.**  Implemented in `termlisp-aldor-macro.el`:
+  `Macro`/`MDefine`/`MLambda` are recognised, `==>` definitions
+  (including the curried form) are normalised by beheading the
+  left-hand side, parameters are alpha-converted, and uses are
+  substituted in source order.  Expansion descends into definitions,
+  lambdas and `where` scopes, follows forward references at the use
+  site, rejects recursive expansion and checks arity, and sees macros
+  defined in included files.  Macros exported only from `.ao` archives
+  are still outside the front end because archives are not loaded.
 - **B3 -- type inference.**  The scope pass recovers written `Declare`,
-  parameter, local and top-level types and splices them into `Id` symes.
-  It does not unify expressions, infer lambda or field types, or rebuild
-  exporter/original links.  An application whose head has no written
-  type is refused by name and position (`tl-aldor--builtin-type-dependency`),
+  parameter, local and top-level types, local type aliases, lambda and
+  application result types, and the type of a bracket value from its
+  declaration; those types feed the five lowering sites inventoried
+  below.  It does not perform general unification or rebuild the
+  reference reader's `exporter`/`original` links; `import from`,
+  parameterized domain instantiation and the reference's limited
+  record/union bracket forms are resolved from the declarations
+  instead.  An application whose head still has no recoverable type is
+  refused by name and position (`tl-aldor--builtin-type-dependency`),
   never guessed.
-- **B5 -- full differential corpus.**  Comparing every lowered file needs
-  the `.ao` archives, which a parse-only front end does not load, and
-  macro expansion (B2).  Only macro-free fixtures can be compared now.
-- **C1/C2 -- full binding and inference.**  The same scope/type limits;
-  `import from`, qualified `D.op` and parameterized domain instantiation
-  are resolved by the reference compiler, not by the parse front end.
+- **B5 -- full differential corpus.**  Comparing every lowered file
+  needs the `.ao` archives, which a parse-only front end does not load.
+  Macro expansion is no longer the blocker; archive-resolved names are.
+- **C1/C2 -- full binding and inference.**  `import from` and
+  parameterized domain instantiation now resolve in the built-in path.
+  The remaining differences are the archive-loaded prelude bindings and
+  general unification, not the syntax.
 - **C5 -- corpus lowering target.**  The corpus harness currently
   parses (1160 of 1190 files, with the reference-rejected thirty
   accounted for); it does not yet lower and byte-compile the accepted

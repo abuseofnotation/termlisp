@@ -31,6 +31,67 @@
   "Parse and annotate SOURCE."
   (tl-aldor-scope-annotate (tl-aldor-parse-string source "<t>")))
 
+(defun tl-aldor-scope-test--find (node predicate)
+  "Return the first node in NODE satisfying PREDICATE."
+  (cond
+   ((not (consp node)) nil)
+   ((funcall predicate node) node)
+   ((not (listp (cdr node))) nil)
+   (t (cl-loop for child in (cdr node)
+               thereis (tl-aldor-scope-test--find child predicate)))))
+
+(ert-deftest tl-aldor-scope-infers-a-local-lambda-binding ()
+  "A `+->' value gets its arrow type and its call gets the result."
+  (let* ((tree (tl-aldor-scope-test--tree
+                (concat "g(): Integer == {\n"
+                        "  f := (x: Integer): Integer +-> x + 1;\n"
+                        "  f 2\n"
+                        "};")))
+         (lambda (tl-aldor-scope-test--find
+                  tree (lambda (n)
+                         (and (tl-abn-node-p n 'Lambda)
+                              (cdr (nth 1 n))))))
+         (call (tl-aldor-scope-test--find
+                tree (lambda (n)
+                       (and (tl-abn-node-p n 'Apply)
+                            (eq (tl-abn-id-name
+                                 (nth 1 n)) 'f)))))
+         (lambda-type (tl-aldor-scope--node-type lambda))
+         (call-type (tl-aldor-scope--node-type call)))
+    (should (tl-abn-node-p lambda-type 'Apply))
+    (should (eq (cdr (assq 'name (nth 1 lambda-type))) '->))
+    (should (eq (tl-abn-id-name call-type) 'Integer))))
+
+(ert-deftest tl-aldor-scope-types-a-record-bracket ()
+  "The declared type of a `local' assignment types its bracket value."
+  (let* ((tree (tl-aldor-scope-test--tree
+                (concat "g(): Integer == {\n"
+                        "  local r: Record(a: Integer, b: Boolean) := [7, true];\n"
+                        "  r.a\n"
+                        "};")))
+         (bracket (tl-aldor-scope-test--find
+                   tree (lambda (n)
+                          (and (tl-abn-node-p n 'Apply)
+                               (eq (tl-abn-id-name (nth 1 n)) 'bracket)))))
+         (type (tl-aldor-scope--node-type bracket)))
+    (should (tl-abn-node-p type 'Apply))
+    (should (eq (tl-abn-id-name (nth 1 type)) 'Record))))
+
+(ert-deftest tl-aldor-scope-types-a-union-bracket ()
+  "A union bracket inherits the Union declaration of its binding."
+  (let* ((tree (tl-aldor-scope-test--tree
+                (concat "g(): Boolean == {\n"
+                        "  local u: Union(i: Integer, b: Boolean) := [3];\n"
+                        "  u case i\n"
+                        "};")))
+         (bracket (tl-aldor-scope-test--find
+                   tree (lambda (n)
+                          (and (tl-abn-node-p n 'Apply)
+                               (eq (tl-abn-id-name (nth 1 n)) 'bracket)))))
+         (type (tl-aldor-scope--node-type bracket)))
+    (should (tl-abn-node-p type 'Apply))
+    (should (eq (tl-abn-id-name (nth 1 type)) 'Union))))
+
 (ert-deftest tl-aldor-scope-annotates-a-definition ()
   "A function Id carries its name, position and written arrow type."
   (let* ((tree (tl-aldor-scope-test--tree
@@ -87,7 +148,7 @@
          (abn (tl-abn--make :tree tree))
          (alias-use (cl-find-if
                      (lambda (id)
-                       (and (eq (tl-abn-id-name id) 'R)
+                       (and (eq (tl-abn-id-name id) 'r)
                             (not (equal (tl-abn-id-srcpos id)
                                         '("<t>" 1 0)))))
                      (tl-aldor-scope-test--ids tree))))

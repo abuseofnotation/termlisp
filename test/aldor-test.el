@@ -13,6 +13,7 @@
 (require 'aldor-parse-test)
 (require 'aldor-prep-test)
 (require 'aldor-builtin-test)
+(require 'aldor-macro-test)
 (require 'aldor-scope-test)
 (require 'aldor-property-test)
 (require 'aldor-perf-test)
@@ -1118,7 +1119,9 @@ builtin operator mapping."
   (eval (car (tl-emit-program (tl-test--lower-tree tree))) t))
 
 (ert-deftest tl-aldor-lower-nothing-and-never ()
-  (should (equal (tl-test--lower-tree '(|Nothing|)) '(nil)))
+  ;; `aldor -Fabn' prints `()' for Nothing and treats it as an empty
+  ;; top-level statement, so it emits no form.
+  (should (equal (tl-test--lower-tree '(|Nothing|)) nil))
   (should (equal (tl-test--lower-tree '(|Never|)) '((error "never"))))
   (should-error (tl-test--eval-tree '(|Never|)) :type 'error))
 

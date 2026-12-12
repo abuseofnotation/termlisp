@@ -810,22 +810,6 @@ raised record instead of being decided statically."
   "Why the most recent built-in compilation fell back to `-Fabn'.
 Nil means the built-in path succeeded (or was not used).")
 
-(defun tl-aldor--macro-free (node)
-  "Return NODE with compile-time macro definitions removed.
-`aldor -Fabn' runs `macEx' first, so its tree has no `Macro' nodes.
-The built-in parser keeps them for `-Fap' parity, but lowering must
-ignore them.  Dotted annotation pairs are copied untouched."
-  (cond
-   ((not (consp node)) node)
-   ((eq (car node) 'Macro) nil)
-   ((eq (car node) 'Id) node)
-   ((not (listp (cdr node))) node)
-   ((eq (car node) 'Sequence)
-    (apply #'tl-abn-node 'Sequence
-           (delq nil (mapcar #'tl-aldor--macro-free (cdr node)))))
-   (t (cons (car node)
-            (mapcar #'tl-aldor--macro-free (cdr node))))))
-
 (defun tl-aldor--builtin-global-names (tree)
   "Return a hash table of the names TREE defines at top level."
   (let ((names (make-hash-table :test #'eq)))
@@ -870,6 +854,10 @@ without guessing.  Those are refused by name and position instead."
                      ;; type constructor such as `->' is not an
                      ;; application the lowerer must classify.
                      ((eq (car node) 'Declare) (walk (nth 1 node)))
+                     ;; A type alias's value is a type expression.
+                     ((and (eq (car node) 'Define)
+                           (tl-abn-node-p (nth 1 node) 'Id))
+                      nil)
                      ;; A `With' base is a type, not an expression; its
                      ;; `within' half holds the declarations to check.
                      ((eq (car node) 'With) (walk (nth 2 node)))
@@ -906,14 +894,15 @@ without guessing.  Those are refused by name and position instead."
 
 (defun tl-aldor--lower-builtin-file (as-file library)
   "Lower AS-FILE through the built-in parser for LIBRARY.
-The parser supplies written declarations, not inferred syme types, so
-applications that need one are refused by name and position;
+The parser supplies written declarations and macro expansion; the
+scope pass adds the expression types the lowering reads.  Applications
+that still have no recoverable type are refused by name and position;
 `:fallback' retries the reference compiler when that happens."
   (let* ((fricas (equal library "fricas"))
          (include-dirs (and fricas
                             (list (tl-aldor-fricas-algebra-dir))))
          (tree (tl-aldor-scope-annotate
-                (tl-aldor--macro-free
+                (tl-aldor-macro-expand
                  (tl-aldor-parse-file as-file include-dirs))))
          (dependency (tl-aldor--builtin-type-dependency tree)))
     (when dependency
@@ -1084,6 +1073,47 @@ are linked without the FriCAS algebra search path."
              emitted
              ""))))
 
+(defun tl-aldor--where-body (node)
+  "Return NODE's expression child, descending a `where' onto a definition."
+  (let ((value (nth 2 node)))
+    (while (and (tl-abn-node-p value 'Lambda)
+                (tl-abn-node-p (nth 3 value) 'Lambda))
+      (setq value (nth 3 value)))
+    (if (tl-abn-node-p value 'Lambda)
+        (nth 3 value)
+      value)))
+
+(defun tl-aldor--wrap-lambda-body (value body)
+  "Return VALUE, a Lambda or curried Lambda chain, with innermost BODY."
+  (if (and (tl-abn-node-p value 'Lambda)
+           (tl-abn-node-p (car (last (cdr value))) 'Lambda))
+      (cons 'Lambda
+            (cons (nth 1 value)
+                  (cons (nth 2 value)
+                        (list (tl-aldor--wrap-lambda-body
+                               (nth 3 value) body)))))
+    (if (tl-abn-node-p value 'Lambda)
+        (list 'Lambda (nth 1 value) (nth 2 value) body)
+      body)))
+
+(defun tl-aldor--where-definition (node)
+  "Return NODE's final Define with its body under the where locals.
+NODE is `(Where LOCALS... DEFINE)'.  Returns nil when the last child is
+not a Define, in which case the whole Where is an expression."
+  (let* ((kids (cdr node))
+         (def (car (last kids)))
+         (locals (butlast kids)))
+    (when (and (tl-abn-node-p def 'Define) locals)
+      (let* ((value (nth 2 def))
+             (body (tl-aldor--where-body def))
+             (where (if (= (length locals) 1)
+                        (list 'Where (car locals) body)
+                      (cons 'Where
+                            (cons (apply #'tl-abn-node 'Sequence locals)
+                                  (list body))))))
+        (list 'Define (nth 1 def)
+              (tl-aldor--wrap-lambda-body value where))))))
+
 (defun tl-aldor--lower-top (abn node acc)
   "Lower top-level NODE onto ACC, returning the new accumulator.
 Top-level statements are lowered left to right with a substitution
@@ -1092,6 +1122,12 @@ substitutes.  Declarative nodes (imports, category/domain bodies) are
 skipped or descended into for their inner defines; everything else
 lowers as an expression statement."
   (cond ((not (consp node)) acc)
+        ((eq (car node) 'Where)
+         (let ((definition (tl-aldor--where-definition node)))
+           (if definition
+               (tl-aldor--lower-top abn definition acc)
+             (append (list (tl-aldor--lower-expr abn node nil))
+                     acc))))
         ((eq (car node) 'Define)
          (pcase (tl-aldor--domain-node-kind abn node)
            ('domain (append (tl-aldor--lower-domain abn node) acc))
@@ -1105,7 +1141,7 @@ lowers as an expression statement."
                        tl-aldor--import-env))
          acc)
         ((memq (car node)
-               '(Inline Declare Export Local
+               '(Inline Declare Export Local Nothing
                  ForeignImport ForeignExport))
          acc)
         ((eq (car node) 'Sequence)
@@ -1126,6 +1162,8 @@ lowers as an expression statement."
                  ('Extend
                   (setq acc (append (tl-aldor--lower-extend abn child)
                                     acc)))
+                 ('Where
+                  (setq acc (tl-aldor--lower-top abn child acc)))
                  ('Import
                   (setq tl-aldor--import-env
                         (append (tl-aldor--import-bindings abn child)
@@ -1169,7 +1207,7 @@ lowers as an expression statement."
                    (setq frame (car res))
                    (dolist (form (cdr res))
                      (push form acc))))
-                  ((or 'nil 'Import 'Inline 'Declare 'Export
+                  ((or 'nil 'Nothing 'Import 'Inline 'Declare 'Export
                        'ForeignImport 'ForeignExport 'Default)
                    nil)
                  (_
@@ -2019,42 +2057,45 @@ receiver is not built around a plain identifier."
 Head-first applications take the result type of the head's arrow
 type; recv-first projections take the selected field's declared
 type; coercions pass through to the target; other nodes qualify
-only when they carry a resolved identifier."
-  (cond
-   ((tl-abn-node-p node 'Id)
-    (let ((syme (tl-abn-id-syme node)))
-      (and syme (tl-abn-syme-type abn syme))))
-   ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
-    (tl-aldor--expr-type-sefo abn (nth 2 node)))
-    ((tl-abn-node-p node 'Apply)
-     (let* ((head (cadr node))
-            (syme (and (tl-abn-node-p head 'Id) (tl-abn-id-syme head)))
-            (ty (and syme (tl-abn-syme-type abn syme)))
-            (local-res (and (tl-abn-node-p head 'Id)
-                            (cdr (assq (tl-abn-id-name head)
-                                       tl-aldor--local-fn-results))))
-            (owner (tl-aldor--expr-type-sefo abn head)))
-       (cond
-        (local-res local-res)
-        ((and ty (eq (tl-aldor--sefo-head-name abn ty) '->))
-         (nth 3 ty))
-        ;; A computed function value of arrow type: take its result.
-        ((and owner (eq (tl-aldor--sefo-head-name abn owner) '->))
-         (nth 3 owner))
-        ;; Array indexing `a(i)' takes the element type of the array.
-        ((and owner
-              (tl-abn-node-p owner 'Apply)
-              (memq (tl-aldor--sefo-head-name abn owner)
-                    '(PrimitiveArray Array Vector String)))
-         (nth 2 owner))
-        ((and (= (length node) 3)
-              (tl-abn-node-p (nth 2 node) 'Id))
-         (let* ((declares (and owner (tl-aldor--sefo-declares owner)))
-                (idx (and declares
-                          (tl-aldor--decl-index
-                           abn declares
-                           (tl-abn-id-name (nth 2 node))))))
-           (and idx (tl-aldor--unwrap-type (nth 2 (nth idx declares)))))))))))
+only when they carry a resolved identifier.  The built-in scope pass
+also splices a `type' annotation onto non-Id expressions, which the
+reference reader carries in a syme instead."
+  (or (tl-aldor-scope--node-type node)
+      (cond
+       ((tl-abn-node-p node 'Id)
+        (let ((syme (tl-abn-id-syme node)))
+          (and syme (tl-abn-syme-type abn syme))))
+       ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
+        (tl-aldor--expr-type-sefo abn (nth 2 node)))
+       ((tl-abn-node-p node 'Apply)
+        (let* ((head (cadr node))
+               (syme (and (tl-abn-node-p head 'Id) (tl-abn-id-syme head)))
+               (ty (and syme (tl-abn-syme-type abn syme)))
+               (local-res (and (tl-abn-node-p head 'Id)
+                               (cdr (assq (tl-abn-id-name head)
+                                          tl-aldor--local-fn-results))))
+               (owner (tl-aldor--expr-type-sefo abn head)))
+          (cond
+           (local-res local-res)
+           ((and ty (eq (tl-aldor--sefo-head-name abn ty) '->))
+            (nth 3 ty))
+           ;; A computed function value of arrow type: take its result.
+           ((and owner (eq (tl-aldor--sefo-head-name abn owner) '->))
+            (nth 3 owner))
+           ;; Array indexing `a(i)' takes the element type of the array.
+           ((and owner
+                 (tl-abn-node-p owner 'Apply)
+                 (memq (tl-aldor--sefo-head-name abn owner)
+                       '(PrimitiveArray Array Vector String)))
+            (nth 2 owner))
+           ((and (= (length node) 3)
+                 (tl-abn-node-p (nth 2 node) 'Id))
+            (let* ((declares (and owner (tl-aldor--sefo-declares owner)))
+                   (idx (and declares
+                             (tl-aldor--decl-index
+                              abn declares
+                              (tl-abn-id-name (nth 2 node))))))
+              (and idx (tl-aldor--unwrap-type (nth 2 (nth idx declares))))))))))))
 
 (defun tl-aldor--union-owner-sefo (abn)
   "Return the Union sefo a syme named `union' is exported by, or nil.
@@ -2075,9 +2116,14 @@ at the union type it belongs to.  Ambiguity yields nil."
 (defun tl-aldor--union-payload-index (abn declares payload)
   "Return the branch index of DECLARES that holds PAYLOAD's value.
 Aldor picks the branch from the payload's static type; when that type
-is unavailable, an identifier named like a tag selects it directly."
+is unavailable, an identifier named like a tag selects it directly, and
+a literal selects the branch named after its default type."
   (let* ((ptype (tl-aldor--expr-type-sefo abn payload))
-         (pname (and ptype (tl-aldor--sefo-head-name abn ptype))))
+         (pname (or (and ptype (tl-aldor--sefo-head-name abn ptype))
+                    (cond ((tl-abn-node-p payload 'LitInteger) 'Integer)
+                          ((tl-abn-node-p payload 'LitFloat) 'Float)
+                          ((tl-abn-node-p payload 'LitString) 'String)
+                          ((tl-abn-node-p payload 'LitChar) 'Character)))))
     (or (and pname
              (cl-position pname declares
                           :key (lambda (d)
@@ -2157,7 +2203,16 @@ a literal nil."
            (head-id-p (tl-abn-node-p head 'Id))
            (head-name (and head-id-p (cdr (tl-abn-id-name-cell head))))
            (head-syme (and head-id-p (tl-abn-id-syme head)))
-           (owner (and head-syme (tl-aldor--syme-owner-sefo abn head-syme)))
+           (owner (or (and head-syme (tl-aldor--syme-owner-sefo abn head-syme))
+                      ;; The built-in scope pass types a bracket/case/
+                      ;; union expression or its receiver instead of
+                      ;; giving the operator a resolved exporter.
+                      (and (memq head-name '(bracket case union))
+                           (let ((ty (if (eq head-name 'case)
+                                         (tl-aldor--expr-type-sefo
+                                          abn (car args))
+                                       (tl-aldor--expr-type-sefo abn node))))
+                             (and ty (tl-aldor--resolve-type-alias abn ty))))))
            (owner-name (and owner (tl-aldor--sefo-head-name abn owner)))
            (head-ty (tl-aldor--expr-type-sefo abn head))
            (head-ty-name (and head-ty
@@ -2247,9 +2302,15 @@ a literal nil."
        ;; Union construction: bracket exported by a Union type.  The
        ;; branch tag identifies which component the value belongs to.
        ((and (eq head-name 'bracket) (eq owner-name 'Union))
-        (let ((idx (tl-aldor--decl-index
-                    abn (tl-aldor--sefo-declares owner)
-                    (tl-aldor--union-bracket-tag abn head-syme owner))))
+        (let* ((declares (tl-aldor--sefo-declares owner))
+               (idx (or (and head-syme
+                             (tl-aldor--syme-ref-cell head-syme 'original)
+                             (tl-aldor--decl-index
+                              abn declares
+                              (tl-aldor--union-bracket-tag
+                               abn head-syme owner)))
+                        (tl-aldor--union-payload-index
+                         abn declares (car args)))))
           (unless idx
             (signal 'termlisp-aldor-error '("union branch not in type")))
           (unless (= (length args) 1)
@@ -2264,6 +2325,8 @@ a literal nil."
                    '("union expects one argument")))
          (let* ((owner (or (and head-syme
                                 (tl-aldor--syme-owner-sefo abn head-syme))
+                           (let ((ty (tl-aldor--expr-type-sefo abn node)))
+                             (and ty (tl-aldor--resolve-type-alias abn ty)))
                            (tl-aldor--union-owner-sefo abn)))
                 (declares (and owner (tl-aldor--sefo-declares owner)))
                 (idx (or (tl-aldor--arrow-branch-index
@@ -2409,28 +2472,38 @@ a literal nil."
 Every child but the last is a local define; the last child is the
 expression.  The defines become let bindings in source order, so a
 later define may call an earlier one, and the expression lowers with
-the names in scope."
+the names in scope.  A `where { ... }' block contributes its defines in
+order."
   (let* ((kids (cdr node))
          (body (car (last kids)))
          (env1 env)
          (binds nil))
-    (dolist (def (butlast kids))
-      (unless (tl-abn-node-p def 'Define)
-        (signal 'termlisp-aldor-error
-                (list (format "Unsupported where element |%s|"
-                              (car-safe def)))))
-      (let ((decl (nth 1 def))
-            (value (nth 2 def)))
-        (unless (tl-abn-node-p decl 'Declare)
-          (signal 'termlisp-aldor-error
-                  '("where define without declaration")))
-        (let ((name (tl-aldor--decl-name decl)))
-          (push (list name
-                      (if (tl-abn-node-p value 'Lambda)
-                          (tl-aldor--lower-lambda abn value env1)
-                        (tl-aldor--lower-expr abn value env1)))
-                binds)
-          (setq env1 (cons (cons name name) env1)))))
+    (cl-labels
+        ((add (def)
+           (unless (tl-abn-node-p def 'Define)
+             (signal 'termlisp-aldor-error
+                     (list (format "Unsupported where element |%s|"
+                                   (car-safe def)))))
+           (let ((decl (nth 1 def))
+                 (value (nth 2 def)))
+             (cond
+              ;; A local type alias is compile-time only.
+              ((tl-abn-node-p decl 'Id) nil)
+              ((not (tl-abn-node-p decl 'Declare))
+               (signal 'termlisp-aldor-error
+                       '("where define without declaration")))
+              (t
+               (let ((name (tl-aldor--decl-name decl)))
+                 (push (list name
+                             (if (tl-abn-node-p value 'Lambda)
+                                 (tl-aldor--lower-lambda abn value env1)
+                               (tl-aldor--lower-expr abn value env1)))
+                       binds)
+                 (setq env1 (cons (cons name name) env1))))))))
+      (dolist (def (butlast kids))
+        (if (tl-abn-node-p def 'Sequence)
+            (mapc #'add (cdr def))
+          (add def))))
     `(Let ,(nreverse binds)
           ,(tl-aldor--lower-expr abn body env1))))
 
