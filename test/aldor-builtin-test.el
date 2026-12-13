@@ -174,6 +174,38 @@ the same forms as `-Fabn' without an inferred type."
                        (tl-aldor-builtin-test--reference-forms as-file)))
       (delete-file as-file))))
 
+(ert-deftest tl-aldor-builtin-lowers-a-chained-field-assignment ()
+  "`r.a := r.b := v' writes both fields and yields V.
+The inner assignment sits in expression position, so the expression
+assign path must accept a Record field target as well as a variable."
+  (skip-unless (tl-aldor-available-p))
+  (let* ((as-file (tl-aldor-builtin-test--write
+                   (concat "#include \"fricas\"\n"
+                           "import from Integer;\n"
+                           "mkR(): Record(a: Integer, b: Integer) == {\n"
+                           "  r: Record(a: Integer, b: Integer) := [0, 0];\n"
+                           "  r\n"
+                           "};\n"
+                           "chainF(r: Record(a: Integer, b: Integer)): Integer == {\n"
+                           "  r.a := r.b := 5;\n"
+                           "  r.a + r.b\n"
+                           "};\n"
+                           "chainA(): Integer == chainF(mkR());\n")))
+         (el-file (concat (file-name-sans-extension as-file) ".el")))
+    (unwind-protect
+        (progn
+          (should (equal (tl-aldor-builtin-test--builtin-forms as-file)
+                         (tl-aldor-builtin-test--reference-forms as-file)))
+          (let ((source (tl-aldor-compile-file
+                         as-file :parser 'builtin :fallback nil
+                         :library "fricas")))
+            (should (null tl-aldor--last-fallback-reason))
+            (with-temp-file el-file (insert source))
+            (load el-file nil t))
+          (should (equal (funcall 'chainA) 10)))
+      (ignore-errors (delete-file el-file))
+      (delete-file as-file))))
+
 (defconst tl-aldor-builtin-test--aggregate-source
   (concat "#include \"fricas\"\n"
           "import from Integer, Boolean;\n"

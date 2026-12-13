@@ -140,6 +140,35 @@
     (should (tl-abn-node-p type 'Apply))
     (should (eq (cdr (assq 'name (nth 1 type))) 'Record))))
 
+(ert-deftest tl-aldor-scope-binds-an-explicit-import ()
+  "An import list's written declarations type its later uses."
+  (let* ((tree (tl-aldor-scope-test--tree
+                (concat "D: with { f: Integer } == add {\n"
+                        "  import { g: Integer -> Integer } from Foreign C;\n"
+                        "  f: Integer == g 1\n"
+                        "};")))
+         (use (cl-find-if
+               (lambda (id)
+                 (and (eq (tl-abn-id-name id) 'g)
+                      (equal (nth 1 (tl-abn-id-srcpos id)) 3)))
+               (tl-aldor-scope-test--ids tree))))
+    (should use)
+    (should (tl-abn-id-syme use))
+    (should (cdr (assq 'type (tl-abn-id-syme use))))))
+
+(ert-deftest tl-aldor-scope-does-not-close-a-self-reference ()
+  "A type that mentions the Id it types is not spliced into a cycle.
+`((A: Tuple Type) -> (R: Tuple Type)): with' declares the domain `->'
+with a type whose head is `->' itself; attaching that whole type to
+the head Id would make the annotation contain its own node."
+  (let ((tree (tl-aldor-scope-test--tree
+               "((A: Tuple Type) -> (R: Tuple Type)): with == add;")))
+    (dolist (id (tl-aldor-scope-test--ids tree))
+      (let* ((syme (tl-abn-id-syme id))
+             (type (and syme (cdr (assq 'type syme)))))
+        (when type
+          (should-not (tl-aldor-scope--contains-node-p type id)))))))
+
 (ert-deftest tl-aldor-scope-keeps-a-type-alias ()
   "An Id used in type position resolves to the alias definition."
   (let* ((tree (tl-aldor-scope-test--tree

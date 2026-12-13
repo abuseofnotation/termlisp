@@ -861,13 +861,23 @@ without guessing.  Those are refused by name and position instead."
                      ;; A `With' base is a type, not an expression; its
                      ;; `within' half holds the declarations to check.
                      ((eq (car node) 'With) (walk (nth 2 node)))
-                     ((memq (car node) '(Import Inline))
+                     ((memq (car node) '(Import Inline ForeignImport Builtin))
                       (walk (nth 1 node)))
                      ((eq (car node) 'Export)
                       (walk (nth 1 node))
                       (walk (nth 2 node))
                       (walk (nth 3 node)))
                      ((eq (car node) 'Add) (walk (nth 2 node)))
+                     ;; A coercion's second operand is a type.
+                     ((memq (car node)
+                            '(PretendTo RestrictTo CoerceTo Qualify))
+                      (walk (nth 1 node)))
+                     ;; A lambda is `(params result-type body label)';
+                     ;; the result type is not an expression.
+                     ((eq (car node) 'Lambda)
+                      (walk (nth 1 node))
+                      (walk (nth 3 node))
+                      (walk (nth 4 node)))
                      ((tl-abn-node-p node 'Apply)
                       (let* ((name (tl-aldor--builtin-application-name node))
                              (id (let ((head (nth 1 node)))
@@ -1318,23 +1328,71 @@ yield a single form."
 
 (defun tl-aldor--lower-expr-assign (abn expr env)
   "Lower expression-position assignment EXPR given ENV.
-Only assignment to an actual variable -- a parameter or a
-loop-promoted local -- is supported.  The right-hand side is bound to
-a temporary, the variable is written, and the temporary is the value
-of the expression."
-  (let ((lhs (nth 1 expr)))
-    (unless (tl-abn-node-p lhs 'Id)
-      (signal 'termlisp-aldor-error
-              '("Unsupported assignment target")))
-    (let* ((name (tl-abn-id-name lhs))
-           (hit (and name (assq name env))))
-      (unless (and hit (eq (cdr hit) name))
-        (signal 'termlisp-aldor-error
-                (list (format "Expression assignment to non-variable |%s|"
-                              name))))
-      (let ((rhs (tl-aldor--lower-expr abn (nth 2 expr) env)))
+An assignment to a variable writes it and yields the written value.
+A field or element write (`r.f := v', `a(i) := v') updates the
+receiver variable and yields the value as well.  The receiver must
+already be a real variable: an expression cannot rebind a substitution
+local for the rest of a sequence."
+  (let ((lhs (nth 1 expr))
+        (rhs (tl-aldor--lower-expr abn (nth 2 expr) env)))
+    (cond
+     ((tl-abn-node-p lhs 'Id)
+      (let* ((name (tl-abn-id-name lhs))
+             (hit (and name (assq name env))))
+        (unless (and hit (eq (cdr hit) name))
+          (signal 'termlisp-aldor-error
+                  (list (format "Expression assignment to non-variable |%s|"
+                                name))))
         `(Let ((tl-assign-tmp ,rhs))
-              (Seq (Setq ,name tl-assign-tmp) tl-assign-tmp))))))
+              (Seq (Setq ,name tl-assign-tmp) tl-assign-tmp))))
+     ((tl-abn-node-p lhs 'Apply)
+      (let* ((kids (cdr lhs))
+             (recv (car kids)))
+        (unless (= (length kids) 2)
+          (signal 'termlisp-aldor-error
+                  '("Unsupported assignment target")))
+        (let* ((rname (or (and (tl-abn-node-p recv 'Id)
+                               (tl-abn-id-name recv))
+                          (tl-aldor--recv-var-name recv)))
+               (ty (tl-aldor--resolve-type-alias
+                    abn (tl-aldor--expr-type-sefo abn recv)))
+               (ty-name (and ty (tl-aldor--sefo-head-name abn ty)))
+               (hit (and rname (assq rname env)))
+               (field-p (memq ty-name '(Record Union)))
+               (array-p (memq ty-name
+                              '(PrimitiveArray Array Vector String))))
+          (unless (and rname hit (eq (cdr hit) rname)
+                       (or field-p array-p))
+            (signal 'termlisp-aldor-error
+                    (list (format
+                           "Expression assignment to non-variable |%s|"
+                           rname))))
+          (if field-p
+              (let* ((tag (cadr kids))
+                     (tag-name (and (tl-abn-node-p tag 'Id)
+                                    (tl-abn-id-name tag)))
+                     (idx (and tag-name
+                               (tl-aldor--decl-index
+                                abn (tl-aldor--sefo-declares ty)
+                                tag-name))))
+                (unless idx
+                  (signal 'termlisp-aldor-error
+                          '("Unsupported assignment target")))
+                (let ((slot (if (eq ty-name 'Union) 1 idx)))
+                  `(Let ((tl-assign-tmp ,rhs))
+                     (Seq (Setq ,rname
+                                (FieldSet ,rname ,slot tl-assign-tmp))
+                          tl-assign-tmp))))
+            `(Let ((tl-assign-tmp ,rhs))
+               (Seq (ArraySet ,rname
+                              ,(tl-aldor--array-index-ir
+                                ty-name (tl-aldor--lower-expr
+                                         abn (cadr kids) env))
+                              tl-assign-tmp)
+                    tl-assign-tmp))))))
+     (t
+      (signal 'termlisp-aldor-error
+              '("Unsupported assignment target"))))))
 
 (defun tl-aldor--type-node-p (node)
   "Non-nil when NODE is an `add'/`with' value, label-wrapped or not."
@@ -1502,9 +1560,13 @@ binds them as real variables."
     form))
 
 (defun tl-aldor--node-position (node)
-  "Return the first source position found in NODE or its children."
+  "Return the first source position found in NODE or its children.
+Annotation cells such as `(name . SYM)' are dotted pairs, not nodes;
+they are skipped rather than walked, since reading their cdr as a
+child list would signal."
   (cond
    ((not (consp node)) nil)
+   ((not (proper-list-p node)) nil)
    ((and (consp (nth 1 node)) (eq (car (nth 1 node)) 'srcpos))
     (cdr (nth 1 node)))
    (t
@@ -3462,7 +3524,8 @@ rejected."
                      (let* ((rname (or (and (tl-abn-node-p recv 'Id)
                                             (tl-abn-id-name recv))
                                        (tl-aldor--recv-var-name recv)))
-                            (ty (tl-aldor--expr-type-sefo abn recv))
+                            (ty (tl-aldor--resolve-type-alias
+                                 abn (tl-aldor--expr-type-sefo abn recv)))
                             (ty-name (and ty
                                           (tl-aldor--sefo-head-name
                                            abn ty)))

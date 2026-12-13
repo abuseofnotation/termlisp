@@ -1745,6 +1745,19 @@ The oracle test compares the built-in and reference lowerings on
 fixtures with and without macros; `TODO.md` records the remaining
 archive and inference work.
 
+On `dev`, `make corpus` runs both corpus-wide checks in one command.
+It compares `tl-aldor-parse-sexpr` with `aldor -Fap` for all 88 files
+under `aldor/lib/aldor/src` and reports the first difference with its
+file, position and subterms.  The same run then parses, expands
+macros, annotates scopes, lowers, emits and byte-compiles every file in
+process; a refusal is reported with its stage and position and the run
+continues.  All 88 files currently match the reference parse.  Twenty
+lower and compile; the other 68 are refused at scope (64, for names
+exported only from `.ao` archives) or at lower (4, for archive or
+runtime names), so a parse difference is the only condition that fails
+this target.  Set `TERMLISP_ALDOR_CORPUS` to point the harness at
+another source tree.
+
 #### Using the parse front end
 
 The stages are usable one at a time:

@@ -511,11 +511,30 @@ signals, since recovery only has tokens to work with."
 
 ;;; Declarations
 
+(defun tl-aldor-parse--decl-part (parser)
+  "Parse a DeclPart from PARSER, returning a Type or Hide node.
+Return Nothing when there is no declaration part."
+  (cond
+   ((tl-aldor-parse--at-op-p parser ":")
+    (tl-aldor-parse--advance parser)
+    (tl-aldor-parse--type parser))
+   ((tl-aldor-parse--at-op-p parser ":*")
+    (tl-aldor-parse--advance parser)
+    (tl-aldor-parse--node 'Hide (tl-aldor-parse--type parser)))
+   (t (tl-aldor-parse--node 'Nothing))))
+
 (defun tl-aldor-parse--sig (parser)
-  "Parse a Sig (a binding or a block) from PARSER."
+  "Parse a Sig (a declaration binding or a block) from PARSER.
+`InfixedExprsDecl' lets one declaration part cover a comma-separated
+list of names, so `a, b: T' becomes `(Declare (Comma a b) T)'."
   (if (tl-aldor-parse--at-block-p parser)
       (tl-aldor-parse--block parser)
-    (tl-aldor-parse--comma parser)))
+    (let* ((lhs (tl-aldor-parse--infixed-expr-list parser))
+           (type (tl-aldor-parse--decl-part parser))
+           (lhs (if (tl-abn-node-p type 'Nothing)
+                    lhs
+                  (tl-aldor-parse--node 'Declare lhs type))))
+      (tl-aldor-parse--binding-suffix parser lhs))))
 
 (defun tl-aldor-parse--optional-sig (parser)
   "Parse an optional Sig from PARSER."
@@ -527,6 +546,16 @@ signals, since recovery only has tokens to work with."
           (tl-aldor-parse--eof-p parser))
       (tl-aldor-parse--node 'Nothing)
     (tl-aldor-parse--sig parser)))
+
+(defun tl-aldor-parse--infixed-expr-list (parser)
+  "Parse a comma-separated list of InfixedExpr expressions from PARSER.
+Unlike `tl-aldor-parse--infixed-list', each item excludes the
+declaration part, which `InfixedExprsDecl' applies to the whole list."
+  (let ((items (list (tl-aldor-parse--infixed-expr parser))))
+    (while (tl-aldor-parse--at-op-p parser ",")
+      (tl-aldor-parse--advance parser)
+      (push (tl-aldor-parse--infixed-expr parser) items))
+    (tl-aldor-parse--comma-node (nreverse items))))
 
 (defun tl-aldor-parse--infixed-list (parser)
   "Parse a comma-separated list of Infixed expressions from PARSER."
@@ -556,6 +585,301 @@ WHAT)', then moves a bare identifier or application into the base, so
     (tl-aldor-parse--node 'With what (tl-aldor-parse--node 'Nothing)))
    (t
     (tl-aldor-parse--node 'With (tl-aldor-parse--node 'Nothing) what))))
+
+(defun tl-aldor-parse--split-origin (origin)
+  "Return ORIGIN as a list of import/export origins.
+`abn0ImportSeq' and `abnExport' split a Comma or Sequence origin into
+one declaration per item."
+  (if (and (consp origin) (memq (car origin) '(Comma Sequence)))
+      (cdr origin)
+    (list origin)))
+
+(defun tl-aldor-parse--with-within (what)
+  "Return the body of WHAT, removing a `With' wrapper as `abn0Import' does."
+  (if (tl-abn-node-p what 'With) (nth 2 what) what))
+
+(defun tl-aldor-parse--origin-name (origin)
+  "Return the name of ORIGIN when it is an Id, or nil."
+  (and (consp origin) (eq (car origin) 'Id)
+       (tl-aldor-parse--id-name origin)))
+
+(defun tl-aldor-parse--foreign-arg (origin)
+  "Return the single argument of a `Foreign' ORIGIN, or Nothing."
+  (let ((args (cddr origin)))
+    (if (= (length args) 1) (car args)
+      (tl-aldor-parse--node 'Nothing))))
+
+(defun tl-aldor-parse--normalise-import-one (what origin)
+  "Normalise one import of WHAT from ORIGIN.
+`abnImport' turns imports from Foreign and Builtin into the dedicated
+nodes; every other origin stays an Import."
+  (let ((name (tl-aldor-parse--origin-name origin))
+        (within (tl-aldor-parse--with-within what)))
+    (cond
+     ((eq name 'Builtin)
+      (tl-aldor-parse--node 'Builtin within))
+     ((eq name 'Foreign)
+      (tl-aldor-parse--node 'ForeignImport within
+                            (tl-aldor-parse--node 'Nothing)))
+     ((and (tl-abn-node-p origin 'Apply)
+           (eq (tl-aldor-parse--id-name (nth 1 origin)) 'Foreign))
+      (tl-aldor-parse--node 'ForeignImport within
+                            (tl-aldor-parse--foreign-arg origin)))
+     (t
+      (tl-aldor-parse--node 'Import what origin)))))
+
+(defun tl-aldor-parse--normalise-import (what origin)
+  "Return the `abnImport' normal form of WHAT from ORIGIN.
+A comma-separated origin becomes a Sequence of imports, and Foreign or
+Builtin select their own node kinds."
+  (let ((origins (tl-aldor-parse--split-origin origin)))
+    (if (cdr origins)
+        (apply #'tl-aldor-parse--node 'Sequence
+               (mapcar (lambda (one)
+                         (tl-aldor-parse--normalise-import-one what one))
+                       origins))
+      (tl-aldor-parse--normalise-import-one what (car origins)))))
+
+(defun tl-aldor-parse--normalise-inline (what origin)
+  "Return the `abnInline' normal form of WHAT from ORIGIN."
+  (let ((origins (tl-aldor-parse--split-origin origin)))
+    (if (cdr origins)
+        (apply #'tl-aldor-parse--node 'Sequence
+               (mapcar (lambda (one)
+                         (tl-aldor-parse--node 'Inline what one))
+                       origins))
+      (tl-aldor-parse--node 'Inline what (car origins)))))
+
+(defun tl-aldor-parse--sequence-items (node)
+  "Return NODE as a list of sequence items.
+A non-Sequence is one item, as `abn0SeqConcat' treats it."
+  (if (tl-abn-node-p node 'Sequence) (cdr node) (list node)))
+
+(defun tl-aldor-parse--sequence-node (items)
+  "Return ITEMS as a Sequence node, preserving an empty sequence."
+  (apply #'tl-aldor-parse--node 'Sequence items))
+
+(defun tl-aldor-parse--with-flatten (node)
+  "Flatten NODE's nested sequences and base-less With nodes.
+This mirrors `abn0WithFlatten'."
+  (if (not (tl-abn-node-p node 'Sequence))
+      node
+    (let ((items (mapcan
+                  (lambda (item)
+                    (cond
+                     ((tl-abn-node-p item 'Sequence)
+                      (cdr (tl-aldor-parse--with-flatten item)))
+                     ((and (tl-abn-node-p item 'With)
+                           (tl-abn-node-p (nth 1 item) 'Nothing))
+                      (cdr (tl-aldor-parse--with-flatten (nth 2 item))))
+                     (t (list item))))
+                  (cdr node))))
+      (if (equal items (cdr node))
+          node
+        (tl-aldor-parse--sequence-node items)))))
+
+(defun tl-aldor-parse--join-p (node)
+  "Return non-nil when NODE is an application of Join."
+  (and (tl-abn-node-p node 'Apply)
+       (eq (tl-aldor-parse--id-name (nth 1 node)) 'Join)))
+
+(defun tl-aldor-parse--join-flatten (node)
+  "Flatten nested Join applications in NODE."
+  (apply #'tl-aldor-parse--node 'Apply
+         (nth 1 node)
+         (mapcan (lambda (arg)
+                   (if (tl-aldor-parse--join-p arg)
+                       (cdr (cdr (tl-aldor-parse--join-flatten arg)))
+                     (list arg)))
+                 (cddr node))))
+
+(defun tl-aldor-parse--abn-equal (a b)
+  "Return non-nil when A and B are equal abstract syntax.
+Source positions are annotations, so two `Id' nodes are equal when
+they name the same identifier, as `abEqual' decides."
+  (cond
+   ((and (consp a) (consp b)
+         (eq (car a) 'Id) (eq (car b) 'Id))
+    (equal (tl-aldor-parse--id-name a) (tl-aldor-parse--id-name b)))
+   ((and (consp a) (consp b))
+    (and (eq (car a) (car b))
+         (= (length a) (length b))
+         (cl-every #'tl-aldor-parse--abn-equal (cdr a) (cdr b))))
+   (t (equal a b))))
+
+(defun tl-aldor-parse--remove-duplicates (items)
+  "Return ITEMS without later equal duplicates."
+  (let ((seen nil) (out nil))
+    (dolist (item items)
+      (unless (cl-member item seen :test #'tl-aldor-parse--abn-equal)
+        (push item seen)
+        (push item out)))
+    (nreverse out)))
+
+(defun tl-aldor-parse--join-normalise (node)
+  "Flatten and deduplicate NODE, then unwrap a nullary or unary Join."
+  (let ((items (tl-aldor-parse--remove-duplicates
+                (cl-remove-if (lambda (item)
+                                (tl-abn-node-p item 'Nothing))
+                              (cdr (cdr (tl-aldor-parse--join-flatten node)))))))
+    (cond ((null items) (tl-aldor-parse--node 'Nothing))
+          ((null (cdr items)) (car items))
+          (t (apply #'tl-aldor-parse--node 'Apply (nth 1 node) items)))))
+
+(defun tl-aldor-parse--cat-valued-p (node)
+  "Return non-nil when NODE is category-valued, as `ab0IfIsCat' decides."
+  (cond
+   ((not (consp node)) nil)
+   ((memq (car node) '(Id Apply Nothing)) t)
+   ((eq (car node) 'If)
+    (and (tl-aldor-parse--cat-valued-p (nth 2 node))
+         (tl-aldor-parse--cat-valued-p (nth 3 node))))
+   ((eq (car node) 'Sequence)
+    (cl-every #'tl-aldor-parse--cat-valued-p (cdr node)))
+   (t nil)))
+
+(defun tl-aldor-parse--with-category-base (base within)
+  "Move category values from WITHIN into BASE, as `abnWith' does.
+Return (NEW-BASE . NEW-WITHIN)."
+  (let ((base-items (if (tl-aldor-parse--join-p base)
+                        (cddr base)
+                      (if (tl-abn-node-p base 'Nothing) nil (list base))))
+        (cats nil)
+        (others nil))
+    (dolist (item (if (tl-abn-node-p within 'Sequence)
+                      (cdr within)
+                    (list within)))
+      (cond
+       ((tl-abn-node-p item 'Nothing) nil)
+       ((or (tl-abn-node-p item 'Id)
+            (tl-abn-node-p item 'Apply)
+            (and (tl-abn-node-p item 'If)
+                 (tl-aldor-parse--cat-valued-p item)))
+        (push item cats))
+       (t (push item others))))
+    (setq cats (nreverse cats)
+          others (nreverse others))
+    (let ((copied (append base-items cats)))
+      (if copied
+          (cons (apply #'tl-aldor-parse--node 'Apply
+                       (tl-aldor-parse--named-id-nil 'Join) copied)
+                (if others
+                    (tl-aldor-parse--sequence-node others)
+                  (tl-aldor-parse--node 'Nothing)))
+        (cons base within)))))
+
+(defun tl-aldor-parse--with-remove-dups (within)
+  "Replace later equal elements of WITHIN with Nothing, as `abnWith'."
+  (if (not (tl-abn-node-p within 'Sequence))
+      within
+    (let* ((items (copy-sequence (cdr within)))
+           (n (length items)))
+      (dotimes (i n)
+        (let ((a (nth i items)))
+          (unless (tl-abn-node-p a 'Nothing)
+            (cl-loop for j from (1+ i) below n
+                     for b = (nth j items)
+                     unless (tl-abn-node-p b 'Nothing)
+                     when (tl-aldor-parse--abn-equal a b)
+                     do (setf (nth j items)
+                              (tl-aldor-parse--node 'Nothing))))))
+      (tl-aldor-parse--sequence-node items))))
+
+(defun tl-aldor-parse--default-node (defs)
+  "Return a Default node for the declarations in DEFS."
+  (if (and (= (length defs) 1)
+           (tl-abn-node-p (car defs) 'Default))
+      (car defs)
+    (tl-aldor-parse--node
+     'Default
+     (if (= (length defs) 1)
+         (car defs)
+       (tl-aldor-parse--sequence-node defs)))))
+
+(defun tl-aldor-parse--with-merge-defaults (within)
+  "Normalise WITHIN to Nothing, one node or a sequence."
+  (if (not (tl-abn-node-p within 'Sequence))
+      within
+    (let ((normals nil) (defs nil))
+      (dolist (item (cdr within))
+        (if (tl-abn-node-p item 'Default)
+            (let ((body (nth 1 item)))
+              (cond
+               ((tl-abn-node-p body 'Sequence)
+                (dolist (one (cdr body))
+                  (push one defs)))
+               ((tl-abn-node-p body 'Declare)
+                (push item defs))
+               (t (push body defs))))
+          (push item normals)))
+      (setq normals (nreverse normals)
+            defs (nreverse defs))
+      (let ((normc (length normals))
+            (defc (length defs)))
+        (cond
+         ((= normc 0)
+          (if (= defc 0)
+              within
+            (tl-aldor-parse--default-node defs)))
+         ((= defc 0)
+          (if (= normc 1)
+              (car normals)
+            (tl-aldor-parse--sequence-node normals)))
+         (t
+          (tl-aldor-parse--sequence-node
+           (append normals (list (tl-aldor-parse--default-node defs))))))))))
+
+(defun tl-aldor-parse--normalise-with (base within)
+  "Return the `abnWith' normal form of BASE and WITHIN."
+  (setq base (tl-aldor-parse--with-flatten base)
+        within (tl-aldor-parse--with-flatten within))
+  (while (and (tl-abn-node-p within 'With)
+              (tl-abn-node-p (nth 1 within) 'Nothing))
+    (setq within (nth 2 within)))
+  (while (and (tl-abn-node-p base 'With)
+              (tl-abn-node-p (nth 1 base) 'Nothing))
+    (setq within (tl-aldor-parse--sequence-node
+                  (append (tl-aldor-parse--sequence-items (nth 2 base))
+                          (tl-aldor-parse--sequence-items within)))
+          base (nth 1 base)))
+  (when (tl-abn-node-p base 'Sequence)
+    (setq within (tl-aldor-parse--sequence-node
+                  (append (cdr base)
+                          (tl-aldor-parse--sequence-items within)))
+          base (tl-aldor-parse--node 'Nothing)))
+  ;; The reference normalises the whole tree once before and once after
+  ;; macro expansion.  The first pass blanks duplicate with-body items to
+  ;; Nothing; the second pass then rebuilds a base-join body without them.
+  (setq within (tl-aldor-parse--with-remove-dups within))
+  (let ((parts (tl-aldor-parse--with-category-base base within)))
+    (setq base (car parts)
+          within (cdr parts)))
+  (when (tl-aldor-parse--join-p base)
+    (setq base (tl-aldor-parse--join-normalise base)))
+  (setq within (tl-aldor-parse--with-remove-dups within))
+  (setq within (tl-aldor-parse--with-merge-defaults within))
+  (tl-aldor-parse--node 'With base within))
+
+(defun tl-aldor-parse--normalise-export (what from to)
+  "Return the `abnExport' normal form of WHAT FROM TO.
+An export to Foreign becomes ForeignExport, and a comma-separated
+origin becomes a Sequence of exports."
+  (let ((to-name (tl-aldor-parse--origin-name to)))
+    (cond
+     ((or (eq to-name 'Foreign)
+          (and (tl-abn-node-p to 'Apply)
+               (eq (tl-aldor-parse--id-name (nth 1 to)) 'Foreign)))
+      (tl-aldor-parse--node 'ForeignExport what to))
+     ((tl-abn-node-p to 'Nothing)
+      (let ((origins (tl-aldor-parse--split-origin from)))
+        (if (cdr origins)
+            (apply #'tl-aldor-parse--node 'Sequence
+                   (mapcar (lambda (one)
+                             (tl-aldor-parse--node
+                              'Export what one (tl-aldor-parse--node 'Nothing)))
+                           origins))
+          (tl-aldor-parse--node 'Export what from to))))
+     (t (tl-aldor-parse--node 'Export what from to)))))
 
 (defun tl-aldor-parse--macro-params (params)
   "Return PARAMS as the Comma of Ids an MLambda carries.
@@ -660,10 +984,11 @@ the normalised expression."
                        (tl-aldor-parse--infixed parser))
                    (tl-aldor-parse--node 'Nothing)))
              (from (tl-aldor-parse--optional-from parser))
-             ;; `abnExport' leaves `export WHAT;' alone but wraps a
-             ;; body that names a source or destination.
-             (what (if (or (not (tl-abn-node-p to 'Nothing))
-                           (not (tl-abn-node-p from 'Nothing)))
+             ;; `abnExport' leaves `export WHAT;' alone, and an export
+             ;; to a destination keeps WHAT unwrapped; only an export
+             ;; from a source wraps the body in a base-less With.
+             (what (if (and (tl-abn-node-p to 'Nothing)
+                            (not (tl-abn-node-p from 'Nothing)))
                        (tl-aldor-parse--declaration-with what)
                      what)))
         (tl-aldor-parse--node 'Export what from to)))
@@ -694,10 +1019,10 @@ the normalised expression."
     (tl-aldor-parse--flow parser))
    (t (tl-aldor-parse--simple-binding parser))))
 
-(defun tl-aldor-parse--simple-binding (parser)
-  "Parse a binding that starts with an Infixed expression from PARSER."
-  (let ((lhs (tl-aldor-parse--infixed parser)))
-    (cond
+(defun tl-aldor-parse--binding-suffix (parser lhs)
+  "Parse the operator and body that may follow the binding head LHS.
+PARSER is positioned just after LHS."
+  (cond
      ((tl-aldor-parse--member-kw-p parser tl-aldor-parse--iterator-keywords)
       (let* ((iterators (tl-aldor-parse--iterators parser))
              (collect (apply #'tl-aldor-parse--node 'Collect
@@ -732,7 +1057,11 @@ the normalised expression."
      ((tl-aldor-parse--at-op-p parser "+->*")
       (tl-aldor-parse--advance parser)
       (tl-aldor-parse--lambda lhs (tl-aldor-parse--binding parser) t))
-     (t lhs))))
+     (t lhs)))
+
+(defun tl-aldor-parse--simple-binding (parser)
+  "Parse a binding that starts with an Infixed expression from PARSER."
+  (tl-aldor-parse--binding-suffix parser (tl-aldor-parse--infixed parser)))
 
 (defun tl-aldor-parse--if-statement (parser)
   "Parse an `if' statement from PARSER."
@@ -1580,6 +1909,19 @@ This mirrors the `abn0Parts' traversal of the reference compiler."
    ;; is still built during parsing, but the normalised tree has none.
    ((eq (car node) 'Documented)
     (tl-aldor-parse--normalize (nth 1 node)))
+   ((eq (car node) 'Import)
+    (let ((args (mapcar #'tl-aldor-parse--normalize (cdr node))))
+      (tl-aldor-parse--normalise-import (nth 0 args) (nth 1 args))))
+   ((eq (car node) 'Inline)
+    (let ((args (mapcar #'tl-aldor-parse--normalize (cdr node))))
+      (tl-aldor-parse--normalise-inline (nth 0 args) (nth 1 args))))
+   ((eq (car node) 'Export)
+    (let ((args (mapcar #'tl-aldor-parse--normalize (cdr node))))
+      (tl-aldor-parse--normalise-export
+       (nth 0 args) (nth 1 args) (nth 2 args))))
+   ((eq (car node) 'With)
+    (let ((args (mapcar #'tl-aldor-parse--normalize (cdr node))))
+      (tl-aldor-parse--normalise-with (nth 0 args) (nth 1 args))))
    (t (let* ((tag (car node))
              (args (mapcar #'tl-aldor-parse--normalize (cdr node)))
              (args (if (eq tag 'Sequence)

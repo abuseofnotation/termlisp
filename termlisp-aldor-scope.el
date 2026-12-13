@@ -64,6 +64,24 @@ This is a no-op for names that already carry a lowercase letter."
   "Return the name of Id NODE, or nil."
   (and (tl-abn-node-p node 'Id) (tl-abn-id-name node)))
 
+(defun tl-aldor-scope--contains-node-p (tree node)
+  "Return non-nil when TREE contains NODE by identity.
+A binding whose type mentions the identifier it types -- the domain
+`->' declared as `->(A, R)' -- would make the annotation point back at
+itself, so such a type is not spliced.  The walk keeps a visited table
+because already-annotated trees may share structure."
+  (let ((seen (make-hash-table :test #'eq)))
+    (cl-labels
+        ((walk (sub)
+           (cond
+            ((eq sub node) t)
+            ((not (consp sub)) nil)
+            ((gethash sub seen) nil)
+            (t
+             (puthash sub t seen)
+             (or (walk (car sub)) (walk (cdr sub)))))))
+      (walk tree))))
+
 (defun tl-aldor-scope--annotate (id entry)
   "Annotate Id ID with the syme described by ENTRY.
 ENTRY is (NAME SRCPOS . TYPE), as the scope tables store it.  A syme
@@ -71,8 +89,11 @@ that already carries a type is left alone because the reference
 reader's annotations are richer than anything this pass can rebuild; a
 name-only syme still gains the written type when one is available."
   (when (tl-abn-node-p id 'Id)
-    (let ((syme (tl-abn-id-syme id))
-          (type (cddr entry)))
+    (let* ((syme (tl-abn-id-syme id))
+           (type (cddr entry))
+           (type (and type
+                      (not (tl-aldor-scope--contains-node-p type id))
+                      type)))
       (cond
        ((null syme)
         (let ((new (list (cons 'name (tl-abn-id-name id)))))
@@ -231,6 +252,28 @@ Anything else stays untyped instead of being guessed."
           (and name
                (cons name (cons (tl-abn-id-srcpos id) (nth 2 decl)))))))))
 
+(defun tl-aldor-scope--declares (node)
+  "Return the Declare nodes in NODE, flattening the wrappers they use.
+An import list reaches the parser as a `With' whose within half is a
+`Declare', a `Sequence' of them, or `Nothing'."
+  (cond
+   ((not (consp node)) nil)
+   ((eq (car node) 'Declare) (list node))
+   ((eq (car node) 'With) (tl-aldor-scope--declares (nth 2 node)))
+   ((memq (car node) '(Sequence Comma Local Default))
+    (apply #'append (mapcar #'tl-aldor-scope--declares (cdr node))))
+   (t nil)))
+
+(defun tl-aldor-scope--import-declares (node)
+  "Return the Declare nodes an import NODE binds explicitly.
+`Import' keeps its list in a `With'; `ForeignImport' and `Builtin'
+keep it directly.  An import with no list (`import from D') binds no
+source-written names and yields nil."
+  (pcase (car-safe node)
+    ('Import (tl-aldor-scope--declares (nth 1 node)))
+    ((or 'ForeignImport 'Builtin) (tl-aldor-scope--declares (nth 1 node)))
+    (_ nil)))
+
 (defun tl-aldor-scope--define-binding (node)
   "Return the scope entry a Define NODE introduces, or nil.
 Besides a `Declare', a type alias (`R == Record(...)') is a Define whose
@@ -315,6 +358,13 @@ under `With'/`Add' are not file-scope names and are not collected."
         (let ((entry (tl-aldor-scope--binding (nth 1 inner))))
           (if entry (cons entry env) env)))
        (t env))))
+   ((memq (car node) '(Import ForeignImport Builtin))
+    ;; An import list is written in the importing file, so its names
+    ;; and types need no archive: bind them for the following forms.
+    (dolist (decl (tl-aldor-scope--import-declares node))
+      (let ((entry (tl-aldor-scope--binding decl)))
+        (when entry (setq env (cons entry env)))))
+    env)
    ((and (tl-abn-node-p node 'Assign)
          (tl-abn-node-p (nth 1 node) 'Declare))
     (let ((entry (tl-aldor-scope--binding (nth 1 node))))
@@ -360,7 +410,13 @@ under `With'/`Add' are not file-scope names and are not collected."
             (tl-aldor-scope--walk-type type globals env)
             (setq body-env
                   (tl-aldor-scope--bind-params
-                   (tl-aldor-scope--params type) body-env globals)))
+                   (tl-aldor-scope--params type) body-env globals))
+            ;; A domain's `with { ... }' names are visible in its
+            ;; implementing body, so one method can call another.
+            (dolist (member (tl-aldor-scope--declares type))
+              (let ((member-entry (tl-aldor-scope--binding member)))
+                (when member-entry
+                  (setq body-env (cons member-entry body-env))))))
           (tl-aldor-scope--walk (nth 2 node) body-env globals)
           (when (and type
                      (not (memq (car-safe (nth 2 node))
@@ -413,8 +469,26 @@ under `With'/`Add' are not file-scope names and are not collected."
       (tl-aldor-scope--walk (nth 2 node) inner globals))
     (tl-aldor-scope--note-type
      node (tl-aldor-scope--infer-type node env globals)))
-   ((memq (car node) '(With Add Import Export Inline Extend))
-    ;; Type-level bodies have their own operation scopes.
+   ((memq (car node) '(Import ForeignImport Builtin))
+    (dolist (decl (tl-aldor-scope--import-declares node))
+      (tl-aldor-scope--walk-type (nth 2 decl) globals env)
+      (tl-aldor-scope--annotate (nth 1 decl) (tl-aldor-scope--binding decl))))
+   ((eq (car node) 'With)
+    ;; The base is a type; the within half declares the domain's
+    ;; members, whose names a following implementing body inherits.
+    (tl-aldor-scope--walk (nth 2 node) env globals)
+    (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals)))
+   ((eq (car node) 'Add)
+    ;; `(Add BASE BODY)': BASE, when present, is a domain expression or
+    ;; a With of declarations; BODY holds the implementations.
+    (tl-aldor-scope--walk (nth 1 node) env globals)
+    (tl-aldor-scope--walk (nth 2 node) env globals)
+    (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals)))
+   ((eq (car node) 'Extend)
+    (tl-aldor-scope--walk (nth 1 node) env globals)
+    (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals)))
+   ((memq (car node) '(Export Inline))
+    ;; Export lists and inline aliases are type-level declarations.
     nil)
    ((eq (car node) 'Documented)
     (tl-aldor-scope--walk (nth 1 node) env globals))

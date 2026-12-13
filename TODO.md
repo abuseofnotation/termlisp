@@ -306,7 +306,7 @@ criterion.
    byte-compiles the files it accepts; `make test` and `make compile`
    stay green.
 
-### Status at 2026-12-12
+### Status at 2026-12-13
 
 The text, layout and grammar tracks (A) are complete.  The in-process
 compilation path is also implemented: `tl-aldor-compile-file` accepts
@@ -340,17 +340,23 @@ Status of the B and C tracks:
   instead.  An application whose head still has no recoverable type is
   refused by name and position (`tl-aldor--builtin-type-dependency`),
   never guessed.
-- **B5 -- full differential corpus.**  Comparing every lowered file
-  needs the `.ao` archives, which a parse-only front end does not load.
-  Macro expansion is no longer the blocker; archive-resolved names are.
+- **B5 -- full differential corpus.**  Complete for the parse tree:
+  `tl-aldor-parse-sexpr` equals `aldor -Fap` on all 88 corpus files, and
+  `make corpus` reports the first difference with file, position and
+  the two subterms.  Comparing every *lowered* file still needs the
+  `.ao` archives, which a parse-only front end does not load.
 - **C1/C2 -- full binding and inference.**  `import from` and
   parameterized domain instantiation now resolve in the built-in path.
   The remaining differences are the archive-loaded prelude bindings and
   general unification, not the syntax.
-- **C5 -- corpus lowering target.**  The corpus harness currently
-  parses (1160 of 1190 files, with the reference-rejected thirty
-  accounted for); it does not yet lower and byte-compile the accepted
-  files as a separate target.
+- **C5 -- corpus lowering target.**  `make corpus` parses all 88
+  files, runs macro expansion, scope annotation, lowering, emission and
+  byte-compilation in process, and reports every refused file by stage
+  and position without aborting.  It currently accepts 20 files and
+  refuses 68: 64 at scope for names exported only from `.ao` archives,
+  and 4 at lower for archive or runtime names (`ArrSet`, `BoolFalse`,
+  `stoGc`, `gcTimer`).  A parse difference or parse error fails the
+  target; refusals are reported limitations, not failures.
 
 The property suite (token spans, token roundtrip, parse idempotence, a
 seeded punctuation fuzz) and the parse-time guard run under `make test`;
