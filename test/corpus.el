@@ -182,7 +182,8 @@ that refused the file and the run can continue with the next one."
               (error "%s" (tl-corpus--dependency-message dependency))))
           (setq stage 'lower)
           (setq source (tl-aldor-source
-                        (tl-aldor-lower (tl-abn--make :tree tree))))
+                        (tl-aldor-lower (tl-abn--make :tree tree))
+                        (tl-aldor-scope-external-names)))
           (setq stage 'write)
           (setq output (expand-file-name
                         (concat (replace-regexp-in-string "[/\\]" "_" rel) ".el")

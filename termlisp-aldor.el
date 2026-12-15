@@ -314,15 +314,40 @@ EXPORTS are Declare nodes, DEFAULTS are Define nodes inside Default."
                  (push d defaults))))))
     (cons (nreverse exports) (nreverse defaults))))
 
-(defun tl-aldor--add-defines (body)
-  "Return the Define nodes in an `add' BODY, including local ones."
+(defun tl-aldor--add-defines (body &optional abn)
+  "Return the Define nodes in an `add' BODY, including local ones.
+A conditional `if T has C then { ... }' contributes the defines of the
+branch its test selects.  ABN holds the resolved tables used to decide
+the test; without it both branches are kept."
   (let (out)
-    (dolist (el (tl-aldor--type-elements body))
-      (cond ((tl-abn-node-p el 'Define)
+    (cl-labels
+        ((scan (el)
+           (cond
+            ((tl-abn-node-p el 'Define)
              (push el out))
             ((tl-abn-node-p el 'Local)
-             (setq out (append (tl-aldor--add-defines (nth 1 el)) out)))))
-    (nreverse out)))
+             (scan (nth 1 el)))
+            ((tl-abn-node-p el 'Sequence)
+             (dolist (child (cdr el))
+               (scan child)))
+            ((tl-abn-node-p el 'If)
+             (let* ((cond-node (nth 1 el))
+                    (test (if (tl-abn-node-p cond-node 'Test)
+                              (nth 1 cond-node)
+                            cond-node))
+                    (then (nth 2 el))
+                    (else (nth 3 el))
+                    (value (and abn
+                                (tl-abn-node-p test 'Has)
+                                (tl-aldor--lower-has abn test))))
+               (cond ((eq value 'False)
+                      (when else (scan else)))
+                     (t
+                      (scan then)
+                      (when else (scan else)))))))))
+      (dolist (el (tl-aldor--type-elements body))
+        (scan el))
+      (nreverse out))))
 
 (defun tl-aldor--parse-domain (abn node)
   "Return a `tl-aldor-domain' for type-level Define NODE, or nil.
@@ -355,7 +380,7 @@ ABN holds the resolved tables."
                              (unless (eq base 'Category) base))
                          (let ((base (tl-aldor--type-head abn result)))
                            (unless (eq base 'Category) base))))
-             (defs (unless category-p (tl-aldor--add-defines body))))
+             (defs (unless category-p (tl-aldor--add-defines body abn))))
         (when name
           (tl-aldor-domain--make
            :name name
@@ -388,15 +413,34 @@ ABN holds the resolved tables."
                                     (tl-aldor--id-srcpos id))
                                name (car entry))))))
 
-(defun tl-aldor--register-extend (_abn node)
-  "Merge an `Extend' NODE into its target domain when the target is known."
+(defvar tl-aldor--extension-targets nil
+  "Hash of domain names that only an `extend' introduces in this file.
+Such a domain has no `Define' of its own; the extension supplies every
+body, so it is lowered from the `Extend' node.")
+
+(defun tl-aldor--register-extend (abn node)
+  "Merge an `Extend' NODE into its target domain.
+A target the file does not define gets a synthetic domain record so
+its bodies still have an instance name and an operation environment."
   (let* ((def (nth 1 node))
          (target (and (tl-abn-node-p def 'Define)
                       (tl-aldor--define-op-name def)))
          (domain (and target (gethash target tl-aldor--domains))))
+    (when (and target (null domain))
+      (setq domain (tl-aldor-domain--make
+                    :name target
+                    :params nil
+                    :category nil
+                    :category-p nil
+                    :exports nil
+                    :defs nil
+                    :defaults nil
+                    :extensions nil))
+      (puthash target domain tl-aldor--domains)
+      (puthash target t tl-aldor--extension-targets))
     (when domain
       (dolist (inner (tl-aldor--add-defines
-                      (tl-aldor--type-body (nth 2 def))))
+                      (tl-aldor--type-body (nth 2 def)) abn))
         (let ((op (tl-aldor--define-op-name inner)))
           (when op
             (push (cons op inner) (tl-aldor-domain-extensions domain))
@@ -488,17 +532,138 @@ ABN holds the resolved tables."
                      :name (tl-aldor--instance-name domain args)
                      :domain (tl-aldor-domain-name domain)
                      :args args
-                     :ops (make-hash-table :test #'eq))))
+                     :ops (make-hash-table :test #'equal))))
           (puthash key inst tl-aldor--instances)
           inst))))
 
-(defun tl-aldor--instance-op (inst op)
-  "Return the emitted symbol for OP in INST."
-  (or (gethash op (tl-aldor-instance-ops inst))
-      (let ((symbol (intern (format "%s$%s" op
-                                    (tl-aldor-instance-name inst)))))
-        (puthash op symbol (tl-aldor-instance-ops inst))
-        symbol)))
+(defun tl-aldor--def-param-count (def)
+  "Return the declared parameter count of definition DEF, or nil.
+The count distinguishes overloads of one operation name."
+  (let* ((decl (nth 1 def))
+         (type (and (tl-abn-node-p decl 'Declare) (nth 2 decl))))
+    (when (and (tl-abn-node-p type 'Apply)
+               (tl-abn-node-p (nth 1 type) 'Id)
+               (memq (tl-abn-id-name (nth 1 type)) '(-> +->)))
+      (let ((params (nth 2 type)))
+        (cond ((tl-abn-node-p params 'Comma) (length (cdr params)))
+              ((tl-abn-node-p params 'Nothing) 0)
+              ((null params) 0)
+              (t 1))))))
+
+(defun tl-aldor--type-head-name (type)
+  "Return the nominal head name of a type node TYPE, or nil.
+Handles a bare name, an application, and a coercion wrapper."
+  (cond
+   ((tl-abn-node-p type 'Id) (tl-abn-id-name type))
+   ((tl-abn-node-p type 'Apply)
+    (tl-aldor--type-head-name (nth 1 type)))
+   ((memq (car-safe type) '(Qualify PretendTo RestrictTo CoerceTo))
+    (tl-aldor--type-head-name (nth 1 type)))
+   (t nil)))
+
+(defun tl-aldor--def-param-heads (def)
+  "Return the nominal type names of definition DEF's parameters."
+  (let* ((decl (nth 1 def))
+         (type (and (tl-abn-node-p decl 'Declare) (nth 2 decl))))
+    (when (and (tl-abn-node-p type 'Apply)
+               (tl-abn-node-p (nth 1 type) 'Id)
+               (memq (tl-abn-id-name (nth 1 type)) '(-> +->)))
+      (let ((params (nth 2 type)))
+        (mapcar (lambda (p)
+                  (tl-aldor--type-head-name
+                   (if (tl-abn-node-p p 'Declare) (nth 2 p) p)))
+                (cond ((tl-abn-node-p params 'Comma) (cdr params))
+                      ((tl-abn-node-p params 'Nothing) nil)
+                      ((null params) nil)
+                      (t (list params))))))))
+
+(defun tl-aldor--instance-accepts-arity-p (inst op arity)
+  "Return non-nil when INST's OP can take ARITY arguments.
+A prelude operator the domain does not really define at this arity --
+a binary minus where the body only has a unary method, say -- must not
+capture the call, so the prelude operator stays available.  The same
+holds for a domain method shadowed by a nested local of the same name:
+`read()' inside a domain that also exports `read(rdr, cased)' belongs
+to the local definition, so a mismatched method must not capture it."
+  (or (null arity)
+      (let* ((domain (and tl-aldor--domains
+                          (gethash (tl-aldor-instance-domain inst)
+                                   tl-aldor--domains)))
+             (defs (and domain (tl-aldor--domain-op-defs domain op)))
+             (counts (delq nil (mapcar #'tl-aldor--def-param-count defs))))
+        (or (null counts) (memql arity counts)))))
+
+(defun tl-aldor--instance-op (inst op &optional src arity param-name)
+  "Return the emitted symbol for OP in INST.
+A domain may define one name at several arities (unary and binary
+minus, say).  ARITY, the number of arguments at a call site, and
+PARAM-NAME, the nominal type of the first argument, select the
+matching overload; SRC, a definition source position, is a last hint.
+With none, the last definition wins, which is what a call site whose
+syme was erased can see."
+  (let* ((domain (and tl-aldor--domains
+                      (gethash (tl-aldor-instance-domain inst)
+                               tl-aldor--domains)))
+         (defs (and domain (tl-aldor--domain-op-defs domain op)))
+         (multi (cdr defs))
+         (arity-matches
+          (and multi arity
+               (cl-loop for def in defs
+                        for i from 0
+                        when (eql (tl-aldor--def-param-count def) arity)
+                        collect i)))
+         (type-matches
+          (and arity-matches param-name
+               (cl-loop for i in arity-matches
+                        for heads = (tl-aldor--def-param-heads (nth i defs))
+                        when (equal (car heads) param-name)
+                        collect i)))
+         (by-src (and multi src
+                      (cl-position-if
+                       (lambda (def)
+                         (equal (tl-aldor--define-srcpos def) src))
+                       defs)))
+         (idx (cond ((and type-matches (= (length type-matches) 1))
+                     (car type-matches))
+                    ((and arity-matches (= (length arity-matches) 1))
+                     (car arity-matches))
+                    (type-matches (car (last type-matches)))
+                    (arity-matches (car (last arity-matches)))
+                    (by-src by-src)
+                    (multi (1- (length defs)))))
+         (key (if multi (cons op idx) op)))
+    (or (gethash key (tl-aldor-instance-ops inst))
+        (let ((symbol (intern (format "%s$%s%s"
+                                      op
+                                      (tl-aldor-instance-name inst)
+                                      (if multi
+                                          (format "$%d" idx)
+                                        "")))))
+          (puthash key symbol (tl-aldor-instance-ops inst))
+          symbol))))
+
+(defun tl-aldor--instance-def-name (inst op def)
+  "Return the emitted name of definition DEF of operation OP in INST.
+A domain may define one name at several arities or operand types, and
+the position of DEF among those definitions picks the overload, the
+same index a call site chooses with `tl-aldor--instance-op'."
+  (let* ((domain (and tl-aldor--domains
+                      (gethash (tl-aldor-instance-domain inst)
+                               tl-aldor--domains)))
+         (defs (and domain (tl-aldor--domain-op-defs domain op)))
+         (multi (cdr defs))
+         (idx (and multi (cl-position def defs :test #'eq)))
+         (key (if multi (cons op idx) op)))
+    (or (gethash key (tl-aldor-instance-ops inst))
+        (let ((symbol (intern (format "%s$%s%s"
+                                      op
+                                      (tl-aldor-instance-name inst)
+                                      (if multi
+                                          (format "$%d" idx)
+                                        "")))))
+          (puthash key symbol (tl-aldor-instance-ops inst))
+          symbol))))
+
 
 (defun tl-aldor--instance-for-key (key)
   "Resolve a type KEY to an instance when it names a known domain."
@@ -532,6 +697,9 @@ ABN holds the resolved tables."
     (dolist (cat (tl-aldor--category-chain domain))
       (push (cons cat inst) env))
     (push (cons (tl-aldor-domain-name domain) inst) env)
+    ;; Inside a domain body `%' names the domain itself, so a value of
+    ;; type `%' can resolve `apply' and `set!' the way a named type does.
+    (push (cons '% inst) env)
     (cl-loop for (param . constraint) in (tl-aldor-domain-params domain)
              for key in (tl-aldor-instance-args inst)
              do (let ((target (tl-aldor--instance-for-key key)))
@@ -575,12 +743,25 @@ ABN holds the resolved tables."
         env))
      (t (list (cons name name))))))
 
-(defun tl-aldor--resolve-owner (owner op)
-  "Return the emitted name of OP owned by OWNER in the current context."
+(defun tl-aldor--resolve-owner (owner op &optional src arity param-name)
+  "Return the emitted name of OP owned by OWNER in the current context.
+SRC, ARITY, and PARAM-NAME select one overload of OP when OWNER
+defines several."
   (let ((inst (or (cdr (assq owner tl-aldor--instance-env))
-                  (cdr (assq owner tl-aldor--import-env)))))
+                  (cdr (assq owner tl-aldor--import-env))
+                  ;; An operation of a domain defined in this file may
+                  ;; be called without importing it, through the static
+                  ;; type of an operand.  A parameterless domain has
+                  ;; exactly one instance, which the program lowers.
+                  (let ((domain (and owner tl-aldor--domains
+                                     (gethash owner tl-aldor--domains))))
+                    (and domain
+                         (not (tl-aldor-domain-category-p domain))
+                         (null (tl-aldor-domain-params domain))
+                         (tl-aldor--instance-for domain nil))))))
     (cond ((tl-aldor-instance-p inst)
-           (tl-aldor--instance-op inst op))
+           (and (tl-aldor--instance-accepts-arity-p inst op arity)
+                (tl-aldor--instance-op inst op src arity param-name)))
           ((and (symbolp inst) (not (eq inst owner)))
            op)
           (t nil))))
@@ -592,35 +773,41 @@ ABN holds the resolved tables."
                               tl-aldor--domains))))
     (and domain (assq op (tl-aldor--domain-operations domain)))))
 
-(defun tl-aldor--name-target (name)
+(defun tl-aldor--name-target (name &optional arity param-name)
   "Resolve operation NAME through the innermost visible instance.
 The instance environment comes first, then the imports; the first
-instance whose domain provides NAME wins."
+instance whose domain provides NAME wins.  ARITY and PARAM-NAME choose
+an overload."
   (when name
     (cl-loop for binding in (append tl-aldor--instance-env
                                     tl-aldor--import-env)
              for inst = (cdr binding)
              when (and (tl-aldor-instance-p inst)
-                       (tl-aldor--instance-has-op-p inst name))
-             return (tl-aldor--instance-op inst name))))
+                       (tl-aldor--instance-has-op-p inst name)
+                       (tl-aldor--instance-accepts-arity-p inst name arity))
+             return (tl-aldor--instance-op inst name nil arity param-name))))
 
-(defun tl-aldor--op-target (id)
+(defun tl-aldor--op-target (id &optional arity param-name)
   "Return the emitted operation name for Id ID, or nil.
-The name is resolved through the definition source position carried by
-ID's syme and the current instance and import environments.  An id
-whose syme the compiler erased (a call made visible by `import from')
-falls back to the innermost imported instance that provides its name."
+ARITY and PARAM-NAME, when known, choose among overloads of one
+operation name.  The name is resolved through the definition source
+position carried by ID's syme and the current instance and import
+environments.  An id whose syme the compiler erased (a call made
+visible by `import from') falls back to the innermost imported
+instance that provides its name."
   (when (and tl-aldor--domains (tl-abn-node-p id 'Id))
     (let* ((src (tl-aldor--id-srcpos id))
            (owner (and src (gethash src tl-aldor--def-owner)))
            (resolved (and owner
-                          (tl-aldor--resolve-owner (car owner) (cdr owner)))))
+                          (tl-aldor--resolve-owner (car owner) (cdr owner)
+                                                   src arity param-name))))
       (or resolved
-          (tl-aldor--name-target (tl-abn-id-name id))))))
+          (tl-aldor--name-target (tl-abn-id-name id) arity param-name)))))
 
-(defun tl-aldor--qualified-target (abn head)
+(defun tl-aldor--qualified-target (abn head &optional arity)
   "Return the emitted operation name for a qualified HEAD, or nil.
-ABN holds the resolved tables.
+ABN holds the resolved tables.  ARITY picks an overload when the
+qualified domain defines the operation more than once.
 HEAD is `(Qualify OP DOMAIN)'; the qualifier names the instance whose
 operation OP is meant, either an imported one or a domain the program
 defines."
@@ -641,12 +828,16 @@ defines."
                                  (tl-aldor--instance-for domain qargs)))
                       (tl-aldor--instance-for domain nil))))
           (and (tl-aldor-instance-p inst)
-               (tl-aldor--instance-op inst op))))
+               (tl-aldor--instance-op inst op
+                                      (tl-aldor--id-srcpos base)
+                                      arity))))
        (t
         (let ((inst (or (cdr (assq qname tl-aldor--instance-env))
                         (cdr (assq qname tl-aldor--import-env)))))
           (and (tl-aldor-instance-p inst)
-               (tl-aldor--instance-op inst op))))))))
+               (tl-aldor--instance-op inst op
+                                      (tl-aldor--id-srcpos base)
+                                      arity))))))))
 
 (defun tl-aldor--effective-defaults (domain)
   "Return the default definitions visible to DOMAIN, nearest wins."
@@ -659,6 +850,37 @@ defines."
     (maphash (lambda (op def) (push (cons op def) out)) table)
     (sort out (lambda (a b)
                 (string< (symbol-name (car a)) (symbol-name (car b)))))))
+
+(defun tl-aldor--domain-op-defs (domain op)
+  "Return DOMAIN's definitions of OP, overloads kept in source order.
+An extension of OP replaces the body's own definitions, matching the
+single-entry view `tl-aldor--domain-operations' presents."
+  (let (ext own)
+    (dolist (entry (tl-aldor-domain-extensions domain))
+      (when (eq (car entry) op)
+        (push (cdr entry) ext)))
+    (if ext
+        (nreverse ext)
+      (dolist (entry (tl-aldor-domain-defs domain))
+        (when (eq (car entry) op)
+          (push (cdr entry) own)))
+      (nreverse own))))
+
+(defun tl-aldor--domain-lowering-defs (domain)
+  "Return (OP . DEFINE) for every definition of DOMAIN to lower.
+Unlike `tl-aldor--domain-operations' this keeps one entry per overload,
+so a unary and a binary definition of the same operator both emit."
+  (let ((seen (make-hash-table :test #'eq)) out)
+    (dolist (entry (tl-aldor--domain-operations domain))
+      (let* ((op (car entry))
+             (defs (and op (tl-aldor--domain-op-defs domain op))))
+        (unless (gethash op seen)
+          (puthash op t seen)
+          (if defs
+              (dolist (def defs)
+                (push (cons op def) out))
+            (push entry out)))))
+    (nreverse out)))
 
 (defun tl-aldor--domain-operations (domain)
   "Return an ordered alist of OPERATION . DEFINE for DOMAIN.
@@ -705,19 +927,106 @@ ABN is the tree DEF came from."
          (list (cons (tl-aldor--define-srcpos def) target))))
     (tl-aldor--lower-define abn def)))
 
-(defun tl-aldor--lower-domain-instance (abn domain inst)
+(defvar tl-aldor--domain-vars nil
+  "Alist from a domain-local variable name to its Ref cell symbol.
+A declaration with a value at a domain body level (`x: T := v') is
+shared by every method, so the lowering gives it one top-level cell
+and reads or writes it through that cell.")
+
+(defun tl-aldor--domain-variable-assigns (node)
+  "Return the Assign nodes that declare shared variables in domain NODE.
+NODE is a domain Define; the body-level `x: T := v' forms become cells
+instead of per-call locals."
+  (let* ((value (nth 2 node))
+         (body (tl-aldor--type-body value))
+         out)
+    (dolist (el (tl-aldor--type-elements body))
+      (let* ((item (if (tl-abn-node-p el 'Local) (nth 1 el) el))
+             (inner (if (tl-abn-node-p item 'Free) (nth 1 item) item))
+             (lhs (and (tl-abn-node-p inner 'Assign) (nth 1 inner))))
+        (when (or (tl-abn-node-p lhs 'Id)
+                  (and (tl-abn-node-p lhs 'Declare)
+                       (tl-abn-node-p (nth 1 lhs) 'Id)))
+          (push inner out))))
+    (nreverse out)))
+
+(defun tl-aldor--domain-free-vars (node)
+  "Return (NAME . INIT) for every `free' declaration in domain NODE.
+NODE is a domain Define.  A free variable is shared by every method,
+wherever its declaration appears, so it becomes one cell per instance.
+INIT is the initializer node, or nil for a bare declaration."
+  (let (out)
+    (cl-labels
+        ((add (id init)
+           (when (tl-abn-node-p id 'Id)
+             (let ((name (tl-abn-id-name id)))
+               (when (and name (not (assq name out)))
+                 (push (cons name init) out)))))
+         (walk (n)
+           (when (consp n)
+             (cond
+              ((eq (car n) 'Declare) nil)
+              ((eq (car n) 'Id) nil)
+              ((eq (car n) 'Free)
+               (let ((inner (nth 1 n)))
+                 (cond
+                  ((tl-abn-node-p inner 'Comma)
+                   (dolist (id (cdr inner)) (add id nil)))
+                  ((tl-abn-node-p inner 'Declare)
+                   (add (nth 1 inner) nil))
+                  ((tl-abn-node-p inner 'Id)
+                   (add inner nil))
+                  ((tl-abn-node-p inner 'Assign)
+                   (let ((lhs (nth 1 inner))
+                         (rhs (nth 2 inner)))
+                     (cond
+                      ((tl-abn-node-p lhs 'Declare)
+                       (add (nth 1 lhs) rhs))
+                      ((tl-abn-node-p lhs 'Id)
+                       (add lhs rhs)))))
+                  (t (walk inner)))))
+              (t (walk (car n))
+                 (when (consp (cdr n)) (walk (cdr n))))))))
+      (walk (nth 2 node)))
+    (nreverse out)))
+
+(defun tl-aldor--domain-variable-cell (name inst)
+  "Return the cell symbol holding domain variable NAME of INST."
+  (intern (format "%s$%s" name (tl-aldor-instance-name inst))))
+
+(defun tl-aldor--lower-domain-variable (abn var inst)
+  "Return the init form for domain variable VAR of INST.
+ABN is the tree the initializer came from; VAR is (NAME . INIT)."
+  (let* ((name (car var))
+         (cell (tl-aldor--domain-variable-cell name inst))
+         (value (if (cdr var)
+                    (tl-aldor--lower-expr abn (cdr var) nil)
+                  'nil)))
+    (list `(define ,cell (NewRef ,value)))))
+
+(defun tl-aldor--lower-domain-instance (abn domain inst &optional vars)
   "Lower every operation of DOMAIN for INST.
-ABN is the tree the domain came from."
+ABN is the tree the domain came from.  VARS are (NAME . INIT) pairs
+for the variables shared by the methods, each emitted as a cell after
+the operations."
   (let* ((tl-aldor--instance-env (tl-aldor--instance-env-for domain inst))
          (tl-aldor--import-env (append tl-aldor--instance-env
                                        tl-aldor--import-env))
+         (tl-aldor--domain-vars
+          (mapcar (lambda (var)
+                    (cons (car var)
+                          (tl-aldor--domain-variable-cell (car var) inst)))
+                  vars))
          forms)
-    (dolist (entry (tl-aldor--domain-operations domain))
+    (dolist (entry (tl-aldor--domain-lowering-defs domain))
       (let* ((op (car entry))
              (def (cdr entry))
-             (target (tl-aldor--instance-op inst op)))
+             (target (tl-aldor--instance-def-name inst op def)))
         (setq forms (append (tl-aldor--lower-definition abn def target)
                             forms))))
+    (dolist (var vars)
+      (setq forms (append (tl-aldor--lower-domain-variable abn var inst)
+                          forms)))
     (nreverse forms)))
 
 (defun tl-aldor--lower-domain (abn node)
@@ -728,25 +1037,43 @@ ABN is the tree NODE came from."
          (instances (if (tl-aldor-domain-params domain)
                         (tl-aldor--domain-instances domain)
                       (list (tl-aldor--instance-for domain nil))))
+         (assigns (tl-aldor--domain-variable-assigns node))
+         (vars (tl-aldor--domain-free-vars node))
          forms)
+    (dolist (assign assigns)
+      (let* ((lhs (nth 1 assign))
+             (id (if (tl-abn-node-p lhs 'Declare) (nth 1 lhs) lhs))
+             (name (tl-abn-id-name id))
+             (cell (and name (assq name vars))))
+        (cond
+         (cell (setcdr cell (nth 2 assign)))
+         (name (setq vars (append vars
+                                  (list (cons name (nth 2 assign)))))))))
     (dolist (inst instances)
-      (setq forms (append (tl-aldor--lower-domain-instance abn domain inst)
+      (setq forms (append (tl-aldor--lower-domain-instance
+                           abn domain inst vars)
                           forms)))
     (nreverse forms)))
 
 (defun tl-aldor--lower-extend (abn node)
   "Lower an external `Extend' NODE; known domains are handled elsewhere.
-ABN is the tree NODE came from."
+A target that only the extension introduces is lowered as one
+instance: its operation calls need the same `op$domain' names a
+`Define' body would get.  ABN is the tree NODE came from."
   (let* ((def (nth 1 node))
          (target (and (tl-abn-node-p def 'Define)
                       (tl-aldor--define-op-name def)))
          (domain (and target (gethash target tl-aldor--domains))))
-    (unless domain
+    (cond
+     ((and domain (gethash target tl-aldor--extension-targets))
+      (tl-aldor--lower-domain-instance
+       abn domain (tl-aldor--instance-for domain nil)))
+     ((null domain)
       (let (forms)
         (dolist (inner (tl-aldor--add-defines
-                        (tl-aldor--type-body (nth 2 def))))
+                        (tl-aldor--type-body (nth 2 def)) abn))
           (setq forms (append (tl-aldor--lower-define abn inner) forms)))
-        (nreverse forms)))))
+        (nreverse forms))))))
 
 (defvar tl-aldor--exception-var nil
   "While lowering an except clause, (ID-NAME . IR-VARIABLE).
@@ -861,8 +1188,13 @@ without guessing.  Those are refused by name and position instead."
                      ;; A `With' base is a type, not an expression; its
                      ;; `within' half holds the declarations to check.
                      ((eq (car node) 'With) (walk (nth 2 node)))
-                     ((memq (car node) '(Import Inline ForeignImport Builtin))
+                     ((memq (car node)
+                            '(Import Inline ForeignImport ForeignExport
+                              Builtin))
                       (walk (nth 1 node)))
+                     ;; Both operands of `has' are types or categories,
+                     ;; not expressions the lowerer must classify.
+                     ((eq (car node) 'Has) nil)
                      ((eq (car node) 'Export)
                       (walk (nth 1 node))
                       (walk (nth 2 node))
@@ -890,9 +1222,22 @@ without guessing.  Those are refused by name and position instead."
                                                tl-aldor--ops))
                                    (not (memq name
                                               '(bracket union case and or not)))
+                                   ;; A name an installed summary lists as
+                                   ;; a domain or category is a type
+                                   ;; constructor used as a value, not a
+                                   ;; call target.
+                                   (not (gethash name (tl-aldor-asy-index)))
                                    (not (and (tl-abn-node-p id 'Id)
                                              (cdr (assq 'type
-                                                        (tl-abn-id-syme id))))))
+                                                        (tl-abn-id-syme id)))))
+                                   ;; A lexically bound name the scope
+                                   ;; pass resolved, even without a
+                                   ;; written type, is a variable or a
+                                   ;; destructured field the lowerer
+                                   ;; applies as a function value.
+                                   (not (and (tl-abn-node-p id 'Id)
+                                             (assq 'bound
+                                                   (tl-abn-id-syme id)))))
                           (setq found (cons name
                                             (and (tl-abn-node-p id 'Id)
                                                  (tl-aldor--node-position
@@ -925,7 +1270,8 @@ that still have no recoverable type are refused by name and position;
                                           (tl-source-position-string pos))
                                 ""))))))
     (tl-aldor-source (tl-aldor-lower
-                      (tl-abn--make :tree tree)))))
+                      (tl-abn--make :tree tree))
+                     (tl-aldor-scope-external-names))))
 
 (defun tl-aldor--compile-reference (as-file library output byte-compile)
   "Compile AS-FILE with `aldor -Fabn' and return the Lisp source.
@@ -1042,6 +1388,7 @@ are linked without the FriCAS algebra search path."
         (tl-aldor--local-fn-results nil)
         (tl-aldor--reserved-def-params (make-hash-table :test #'eq))
         (tl-aldor--domains (make-hash-table :test #'eq))
+        (tl-aldor--extension-targets (make-hash-table :test #'eq))
         (tl-aldor--def-owner (make-hash-table :test #'equal))
         (tl-aldor--instances (make-hash-table :test #'equal))
         (tl-aldor--instance-requests nil)
@@ -1058,9 +1405,20 @@ are linked without the FriCAS algebra search path."
 
 (declare-function tl-emit-program "termlisp-emit" (forms &optional positions))
 
-(defun tl-aldor-source (forms)
-  "Render termlisp FORMS as Emacs Lisp source."
-  (tl-verify-program forms tl-aldor--last-positions)
+(defun tl-aldor-source (forms &optional externals)
+  "Render termlisp FORMS as Emacs Lisp source.
+EXTERNALS, when non-nil, is a hash table or list of names supplied by
+an imported archive; the IR verifier accepts them as call targets with
+unknown arity."
+  (let ((tl-verify-externals
+         (cond
+          ((hash-table-p externals) externals)
+          (externals
+           (let ((table (make-hash-table :test #'eq)))
+             (dolist (name externals) (puthash name t table))
+             table))
+          (t nil))))
+    (tl-verify-program forms tl-aldor--last-positions))
   (let* ((positions tl-aldor--last-positions)
          (emitted (tl-emit-program forms positions)))
     (concat ";;; -*- lexical-binding: t -*-\n"
@@ -1304,11 +1662,17 @@ yield a single form."
                     (tl-aldor--lower-top abn inner nil)))
               (let* ((names (tl-aldor--param-names (nth 1 value)))
                      (pre (cl-remove-if
-                           (lambda (n) (memq n names))
+                           (lambda (n)
+                             (or (memq n names)
+                                 (assq n tl-aldor--domain-vars)))
                            (delete-dups
                             (tl-aldor--expr-assign-names body))))
                      (env (append (mapcar (lambda (n) (cons n n)) names)
-                                  (mapcar (lambda (n) (cons n n)) pre)))
+                                  (mapcar (lambda (n) (cons n n)) pre)
+                                  (mapcar (lambda (v)
+                                            (cons (car v)
+                                                  (list 'Field (cdr v) 0)))
+                                          tl-aldor--domain-vars)))
                      (tests (tl-aldor--param-guard-tests abn (nth 1 value))))
                 (push name tl-aldor--user-functions)
                  (let* ((inner (tl-aldor--wrap-return
@@ -1338,13 +1702,19 @@ local for the rest of a sequence."
     (cond
      ((tl-abn-node-p lhs 'Id)
       (let* ((name (tl-abn-id-name lhs))
-             (hit (and name (assq name env))))
-        (unless (and hit (eq (cdr hit) name))
+             (hit (and name (assq name env)))
+             (cell (and name (cdr (assq name tl-aldor--domain-vars)))))
+        (cond
+         (cell
+          `(Let ((tl-assign-tmp ,rhs))
+                (Seq (FieldSet ,cell 0 tl-assign-tmp) tl-assign-tmp)))
+         ((not (and hit (eq (cdr hit) name)))
           (signal 'termlisp-aldor-error
                   (list (format "Expression assignment to non-variable |%s|"
                                 name))))
-        `(Let ((tl-assign-tmp ,rhs))
-              (Seq (Setq ,name tl-assign-tmp) tl-assign-tmp))))
+         (t
+          `(Let ((tl-assign-tmp ,rhs))
+                (Seq (Setq ,name tl-assign-tmp) tl-assign-tmp))))))
      ((tl-abn-node-p lhs 'Apply)
       (let* ((kids (cdr lhs))
              (recv (car kids)))
@@ -1360,36 +1730,106 @@ local for the rest of a sequence."
                (hit (and rname (assq rname env)))
                (field-p (memq ty-name '(Record Union)))
                (array-p (memq ty-name
-                              '(PrimitiveArray Array Vector String))))
-          (unless (and rname hit (eq (cdr hit) rname)
-                       (or field-p array-p))
+                              '(PrimitiveArray Array Vector String)))
+               (set-op (and (not field-p) (not array-p)
+                            (tl-aldor--element-op-target
+                             abn recv 'set! 3))))
+          (unless (or (and rname hit (or field-p array-p))
+                      set-op)
             (signal 'termlisp-aldor-error
                     (list (format
                            "Expression assignment to non-variable |%s|"
                            rname))))
-          (if field-p
-              (let* ((tag (cadr kids))
-                     (tag-name (and (tl-abn-node-p tag 'Id)
-                                    (tl-abn-id-name tag)))
-                     (idx (and tag-name
-                               (tl-aldor--decl-index
-                                abn (tl-aldor--sefo-declares ty)
-                                tag-name))))
-                (unless idx
-                  (signal 'termlisp-aldor-error
-                          '("Unsupported assignment target")))
-                (let ((slot (if (eq ty-name 'Union) 1 idx)))
-                  `(Let ((tl-assign-tmp ,rhs))
-                     (Seq (Setq ,rname
-                                (FieldSet ,rname ,slot tl-assign-tmp))
-                          tl-assign-tmp))))
-            `(Let ((tl-assign-tmp ,rhs))
-               (Seq (ArraySet ,rname
-                              ,(tl-aldor--array-index-ir
-                                ty-name (tl-aldor--lower-expr
-                                         abn (cadr kids) env))
-                              tl-assign-tmp)
-                    tl-assign-tmp))))))
+          (let* ((identity (and hit (eq (cdr hit) rname)))
+                 (write (and (not field-p)
+                             (cond
+                         (set-op
+                          `(,set-op
+                            ,(if identity
+                                 rname
+                               (tl-aldor--lower-expr abn recv env))
+                            ,(tl-aldor--lower-expr abn (cadr kids) env)
+                            tl-assign-tmp))
+                         (t
+                          `(ArraySet
+                            ,(if identity
+                                 rname
+                               (tl-aldor--lower-expr abn recv env))
+                            ,(tl-aldor--array-index-ir
+                              ty-name
+                              (tl-aldor--lower-expr abn (cadr kids) env))
+                            tl-assign-tmp))))))
+            (if field-p
+                (let* ((tag (cadr kids))
+                       (tag-name (and (tl-abn-node-p tag 'Id)
+                                      (tl-abn-id-name tag)))
+                       (idx (and tag-name
+                                 (tl-aldor--decl-index
+                                  abn (tl-aldor--sefo-declares ty)
+                                  tag-name))))
+                  (unless idx
+                    (signal 'termlisp-aldor-error
+                            '("Unsupported assignment target")))
+                  (let ((slot (if (eq ty-name 'Union) 1 idx)))
+                    (if identity
+                        `(Let ((tl-assign-tmp ,rhs))
+                           (Seq (Setq ,rname
+                                      (FieldSet ,rname ,slot
+                                                tl-assign-tmp))
+                                tl-assign-tmp))
+                      ;; A substitution local cannot be rebound for the
+                      ;; rest of the sequence, but its field write still
+                      ;; has to be evaluated; an object with mutable
+                      ;; representation observes it in place.
+                      `(Let ((tl-assign-tmp ,rhs))
+                         (Seq (FieldSet ,(tl-aldor--lower-expr
+                                          abn recv env)
+                                        ,slot tl-assign-tmp)
+                              tl-assign-tmp)))))
+              `(Let ((tl-assign-tmp ,rhs))
+                 (Seq ,write tl-assign-tmp)))))))
+     ((tl-abn-node-p lhs 'Comma)
+      (let* ((targets (cdr lhs))
+             (rhs-node (nth 2 expr))
+             (names (mapcar (lambda (node)
+                              (and (tl-abn-node-p node 'Id)
+                                   (tl-abn-id-name node)))
+                            targets))
+             (tuple-p (tl-abn-node-p rhs-node 'Comma))
+             (values (and tuple-p (cdr rhs-node))))
+        (unless (and names (cl-every #'identity names))
+          (signal 'termlisp-aldor-error
+                  '("Unsupported assignment target")))
+        (dolist (name names)
+          (let ((hit (and name (assq name env))))
+            (unless (and hit (eq (cdr hit) name))
+              (signal 'termlisp-aldor-error
+                      (list (format
+                             "Expression assignment to non-variable |%s|"
+                             name))))))
+        (when (and tuple-p (/= (length values) (length names)))
+          (signal 'termlisp-aldor-error
+                  '("Unsupported assignment target")))
+        (let ((temps (cl-loop for i from 0 below (length names)
+                              collect (intern (format "%%ta%d" i))))
+              (tv (intern "%%tt")))
+          ;; Evaluate every right-hand value before writing any target,
+          ;; so `(a, b) := (b, a)' swaps.  A single expression yields a
+          ;; tuple vector that is destructured by index.
+          `(Let ,(if tuple-p
+                     (cl-mapcar (lambda (temp node)
+                                  (list temp (tl-aldor--lower-expr
+                                              abn node env)))
+                                temps values)
+                   (cons (list tv rhs)
+                         (cl-loop for temp in temps
+                                  for i from 0
+                                  collect (list temp
+                                                (list 'ArrayRef tv i)))))
+                ,@(cl-mapcar (lambda (name temp)
+                               (list 'Setq name temp))
+                             names temps)
+                (Record ,@temps)))))
      (t
       (signal 'termlisp-aldor-error
               '("Unsupported assignment target"))))))
@@ -1445,7 +1885,8 @@ A reserved-name definition gets its per-site mangled name."
     (unless name
       (signal 'termlisp-aldor-error
               (list (format "declaration without a name: %S" decl))))
-    (let ((emitted (or (and src (cdr (assoc src tl-aldor--name-override)))
+    (let ((emitted (or (and tl-aldor--name-override
+                            (cdr (assoc src tl-aldor--name-override)))
                        (and (memq name tl-aldor--reserved-fns)
                             (tl-aldor--mangled-def id))
                        name)))
@@ -1845,8 +2286,11 @@ ABN is the tree EXPR came from; ENV is the lexical environment."
                    (mapcar (lambda (e) (tl-aldor--lower-expr abn e env))
                            args))))))
 
-(defun tl-aldor--lower-id (id env)
-  "Lower Id ID given environment ENV."
+(defun tl-aldor--lower-id (id env &optional arity)
+  "Lower Id ID given environment ENV.
+ARITY, when given, keeps an operation that this call's argument count
+does not match from capturing the name, so a same-named imported or
+local definition is used instead."
   (let ((cell (tl-abn-id-name-cell id)))
     (unless cell
       (signal 'termlisp-aldor-error
@@ -1854,9 +2298,12 @@ ABN is the tree EXPR came from; ENV is the lexical environment."
     (let* ((name (cdr cell))
            (hit (and name (assq name env))))
       (cond (hit (cdr hit))
+            ;; A domain-level variable lives in a shared cell.
+            ((cdr (assq name tl-aldor--domain-vars))
+             (list 'Field (cdr (assq name tl-aldor--domain-vars)) 0))
             ;; A domain or category operation resolved through its
             ;; definition source position and the current imports.
-            ((tl-aldor--op-target id))
+            ((tl-aldor--op-target id arity))
             ;; A prelude domain/category used as a value.
             ((tl-aldor--domain-id-p id) (list 'quote name))
             ;; A reserved prelude operator: a definition of it is
@@ -2094,7 +2541,11 @@ payload expression itself (a literal, say) carries no type."
     (while (and (< n 8) (tl-abn-node-p ty 'Id))
       (let* ((syme (tl-abn-id-syme ty))
              (next (and syme (tl-abn-syme-type abn syme))))
-        (if (and next (not (equal next ty)))
+        (if (and next
+                 (not (equal next ty))
+                 ;; An inline domain body (`D: with {...} == add {...}')
+                 ;; describes D itself, not an alias for another type.
+                 (not (memq (tl-aldor--type-kind next) '(With Add))))
             (setq ty next
                   n (1+ n))
           (setq n 8))))
@@ -2210,6 +2661,109 @@ first parameter of the bracket function's original (per-branch) type."
               '("union bracket without an identifiable branch")))
     tag))
 
+(defun tl-aldor--instance-of-key (key)
+  "Return the instance denoted by type KEY, or nil.
+KEY is what `tl-aldor--type-key' returns: a symbol for a bare type or
+a cons of a head name and argument keys.  A type parameter bound by
+the enclosing instance resolves to the instance of its actual
+argument."
+  (when key
+    (let* ((name (if (consp key) (car key) key))
+           (args (and (consp key) (cdr key)))
+           (bound (or (cdr (assq name tl-aldor--instance-env))
+                      (cdr (assq name tl-aldor--import-env)))))
+      (cond
+       ((tl-aldor-instance-p bound) bound)
+       ((and (symbolp bound)
+             (tl-aldor-instance-p (tl-aldor--instance-for-key bound)))
+        (tl-aldor--instance-for-key bound))
+       ((gethash name tl-aldor--domains)
+        (let ((domain (gethash name tl-aldor--domains)))
+          (cond
+           (args
+            (when (= (length args)
+                     (length (tl-aldor-domain-params domain)))
+              (tl-aldor--instance-for domain args)))
+           ((null (tl-aldor-domain-params domain))
+            (tl-aldor--instance-for domain nil))
+           (t nil))))
+       (t nil)))))
+
+(defun tl-aldor--type-instance (abn node)
+  "Return the instance of the static type of NODE, or nil.
+ABN holds the resolved tables."
+  (let* ((ty (tl-aldor--resolve-type-alias
+              abn (tl-aldor--expr-type-sefo abn node)))
+         (key (and ty (tl-aldor--type-key abn ty))))
+    (tl-aldor--instance-of-key key)))
+
+(defun tl-aldor--element-op-target (abn recv op arity)
+  "Return the emitted name of OP for the value RECV, or nil.
+`a.i' selects through the receiver type's `apply', and `a.i := v'
+writes through its `set!' or `set!'; OP names that operation.  A type
+with an installed archive but no body in this file contributes the
+bare operation name, which the verifier accepts as external."
+  (let* ((inst (tl-aldor--type-instance abn recv)))
+    (cond
+     ((and (tl-aldor-instance-p inst)
+           (tl-aldor--instance-has-op-p inst op))
+      (tl-aldor--instance-op inst op nil arity))
+     ((and (tl-aldor-instance-p inst)
+           (assq op (tl-aldor-asy-exports
+                     (tl-aldor-instance-domain inst))))
+      ;; The operation comes from an inherited category whose body the
+      ;; archive holds; only its plain name is visible here.
+      op)
+     (inst nil)
+     ((tl-aldor--type-key
+       abn (tl-aldor--resolve-type-alias
+            abn (tl-aldor--expr-type-sefo abn recv)))
+      op)
+     (t nil))))
+
+
+(defun tl-aldor--operand-op-target (abn args op arity)
+  "Return the emitted name of OP resolved through the first operand.
+Aldor permits calling an operation by prefix application, as in
+`namer dispatcher td', when the operand's static type exports it.
+ARGS are the call's argument nodes, ARITY their count."
+  (let* ((first (car args))
+         (inst (and first (tl-aldor--type-instance abn first))))
+    (and (tl-aldor-instance-p inst)
+         (tl-aldor--instance-has-op-p inst op)
+         (tl-aldor--instance-accepts-arity-p inst op arity)
+         (tl-aldor--instance-op inst op nil arity))))
+
+(defun tl-aldor--domain-value-call-target (ty-name op-name)
+  "Return the `apply' operation for a domain value, or nil.
+TY-NAME is the value's domain when the type is resolved; OP-NAME is
+the name of the operand, which finds the instance that defines it when
+an Aldor `%' self type did not resolve.  Applying a domain value,
+`r(args)', means `apply(r, args)'."
+  (let* ((domain (and ty-name (gethash ty-name tl-aldor--domains)))
+         (inst (and domain
+                    (or (cdr (assq ty-name tl-aldor--instance-env))
+                        (cdr (assq ty-name tl-aldor--import-env)))))
+         (inst (or inst (and domain
+                             (null (tl-aldor-domain-params domain))
+                             (tl-aldor--instance-for domain nil))))
+         (inst (or (and inst
+                        (tl-aldor--instance-has-op-p inst 'apply)
+                        inst)
+                   (and op-name
+                        (cl-loop
+                         for binding in (append tl-aldor--instance-env
+                                                tl-aldor--import-env)
+                         for candidate = (cdr binding)
+                         when (and (tl-aldor-instance-p candidate)
+                                   (tl-aldor--instance-has-op-p
+                                    candidate op-name)
+                                   (tl-aldor--instance-has-op-p
+                                    candidate 'apply))
+                         return candidate)))))
+    (and (tl-aldor-instance-p inst)
+         (tl-aldor--instance-op inst 'apply))))
+
 (defun tl-aldor--try-projection (abn node env)
   "Lower receiver.tag APPLY NODE if it is a Record/Union projection.
 Return the lowered form, or nil when NODE is an ordinary application.
@@ -2228,14 +2782,13 @@ owner, and a nested projection receiver is handled recursively."
                  (idx (and ty
                            (tl-aldor--decl-index
                             abn (tl-aldor--sefo-declares ty) tag-name))))
-            (unless idx
-              (signal 'termlisp-aldor-error
-                      (list (format "No field |%s| in %s type"
-                                    tag-name ty-name))))
-            ;; Record fields sit at their declaration index; a union
-            ;; value is [tag payload], so its payload is at slot 1.
-            `(Field ,(tl-aldor--lower-expr abn recv env)
-                    ,(if (eq ty-name 'Union) 1 idx))))))))
+            ;; A tag that is not a field is an enumeration value used
+            ;; as a selector (`r.s'); that is an ordinary `apply'.
+            (when idx
+              ;; Record fields sit at their declaration index; a union
+              ;; value is [tag payload], so its payload is at slot 1.
+              `(Field ,(tl-aldor--lower-expr abn recv env)
+                      ,(if (eq ty-name 'Union) 1 idx)))))))))
 
 (defun tl-aldor--lower-if (abn node env)
   "Lower |If| NODE given environment ENV.
@@ -2279,11 +2832,34 @@ a literal nil."
            (head-ty (tl-aldor--expr-type-sefo abn head))
            (head-ty-name (and head-ty
                               (tl-aldor--sefo-head-name abn head-ty)))
-           (target (cond ((and head-id-p (tl-aldor--op-target head)))
+           (head-param-name
+            (and head-ty
+                 (let ((pt (car (tl-aldor--fun-param-types abn head-ty))))
+                   (and pt (tl-aldor--sefo-head-name abn pt)))))
+           (value-apply
+            (and head-id-p
+                 head-ty
+                 (not (eq head-ty-name '->))
+                 (tl-aldor--domain-value-call-target head-ty-name
+                                                     head-name)))
+           (target (cond ((and head-id-p
+                               (or (null head-ty)
+                                   (eq head-ty-name '->))
+                               (tl-aldor--op-target head (length args)
+                                                    head-param-name)))
                          ((tl-abn-node-p head 'Qualify)
-                          (tl-aldor--qualified-target abn head))))
+                          (tl-aldor--qualified-target
+                           abn head (length args)))))
            (projection (tl-aldor--try-projection abn node env)))
         (cond
+         ;; Applying a domain value, `r(args)': call the domain's
+         ;; `apply' operation with the value as first argument.
+         (value-apply
+          (cons value-apply
+                (cons (tl-aldor--lower-expr abn head env)
+                      (mapcar (lambda (arg)
+                                (tl-aldor--lower-expr abn arg env))
+                              args))))
          ;; A domain or category operation: call the instance's own
          ;; operation, chosen through the definition source position.
          (target
@@ -2498,18 +3074,34 @@ a literal nil."
                 `(tl-output-char ,w ,v)
               `(tl-output-<< ,w ,v))))
          (t
-          (let ((ptypes (and head-ty
-                             (tl-aldor--fun-param-types abn head-ty))))
-           (cons (tl-aldor--lower-expr abn head env)
-                 (cl-loop for arg in args
-                          for i from 0
-                          for pt = (nth i ptypes)
-                          collect
-                          (if (and pt
-                                   (eq (tl-aldor--sefo-head-name abn pt)
-                                       'Generator))
-                              (tl-aldor--lower-expr-gen abn arg env)
-                            (tl-aldor--lower-expr abn arg env))))))))))
+          (if (and head-id-p
+                   (assoc (symbol-name head-name) tl-aldor--ops)
+                   (not (memq head-name tl-aldor--user-functions)))
+              ;; A prelude operator the visible domains do not supply at
+              ;; this arity: use the prelude implementation rather than
+              ;; the head's (single-overload) domain operation.
+              (cons (cdr (assoc (symbol-name head-name) tl-aldor--ops))
+                    (mapcar (lambda (a) (tl-aldor--lower-expr abn a env))
+                            args))
+            (let* ((ptypes (and head-ty
+                                (tl-aldor--fun-param-types abn head-ty)))
+                   (operand-target
+                    (and head-id-p
+                         (tl-aldor--operand-op-target
+                          abn args head-name (length args)))))
+              (cons (or operand-target
+                        (if head-id-p
+                            (tl-aldor--lower-id head env (length args))
+                          (tl-aldor--lower-expr abn head env)))
+                    (cl-loop for arg in args
+                             for i from 0
+                             for pt = (nth i ptypes)
+                             collect
+                             (if (and pt
+                                      (eq (tl-aldor--sefo-head-name abn pt)
+                                          'Generator))
+                                 (tl-aldor--lower-expr-gen abn arg env)
+                               (tl-aldor--lower-expr abn arg env)))))))))))
 
 (defun tl-aldor--lower-lambda (abn lambda env)
   "Lower expression LAMBDA given environment ENV."
@@ -2517,7 +3109,9 @@ a literal nil."
          (body (car (last (cdr lambda))))
          (names (tl-aldor--param-names params))
          (pre (cl-remove-if
-               (lambda (n) (memq n names))
+               (lambda (n)
+                 (or (memq n names)
+                     (assq n tl-aldor--domain-vars)))
                (delete-dups (tl-aldor--expr-assign-names body))))
          (env1 (append (mapcar (lambda (n) (cons n n)) names)
                        (mapcar (lambda (n) (cons n n)) pre)
@@ -2974,23 +3568,30 @@ exhaustion.  Returns nil when ITER is unsupported."
                (segment (tl-aldor--segment-of gen)))
           (cond
            (segment
-            (let ((lo (tl-aldor--lower-expr abn (nth 0 segment) frame))
-                  (hi (tl-aldor--lower-expr abn (nth 1 segment) frame))
-                  (st (if (nth 2 segment)
-                          (tl-aldor--lower-expr abn (nth 2 segment) frame)
-                        1))
-                  (hisym (tl-aldor--gen-fresh "%hi"))
-                  (stsym (tl-aldor--gen-fresh "%st"))
-                  (sgn (tl-aldor--gen-fresh "%sgn")))
+            (let* ((lo (tl-aldor--lower-expr abn (nth 0 segment) frame))
+                   (hi-node (nth 1 segment))
+                   (hi (and hi-node
+                            (tl-aldor--lower-expr abn hi-node frame)))
+                   (st (if (nth 2 segment)
+                           (tl-aldor--lower-expr abn (nth 2 segment) frame)
+                         1))
+                   (hisym (tl-aldor--gen-fresh "%hi"))
+                   (stsym (tl-aldor--gen-fresh "%st"))
+                   (sgn (tl-aldor--gen-fresh "%sgn")))
               ;; The loop variable advances before each body run, so
-              ;; it holds the last iterated value after the loop.
+              ;; it holds the last iterated value after the loop.  An
+              ;; open segment (`lo.. by step') never ends on its own.
               (list var
-                    (list (list hisym hi) (list stsym st)
-                          (list sgn `(if (< ,stsym 0) -1 1))
-                          (unless promoted (list var `(- ,lo ,st))))
+                    (append (when hi (list (list hisym hi)))
+                            (list (list stsym st)
+                                  (list sgn `(if (< ,stsym 0) -1 1))
+                                  (unless promoted
+                                    (list var `(- ,lo ,st)))))
                     (when promoted (list `(Setq ,var (- ,lo ,st))))
                     `(Setq ,var (+ ,var ,stsym))
-                    `(<= (* ,sgn (- (+ ,var ,stsym) ,hisym)) 0)
+                    (if hi
+                        `(<= (* ,sgn (- (+ ,var ,stsym) ,hisym)) 0)
+                      'True)
                     nil
                     nil)))
            ((eq (tl-aldor--sefo-head-name
@@ -3151,7 +3752,9 @@ Apply(`by', seg, s)."
           (unless (eq sname '..)
             (signal 'termlisp-aldor-error
                     '("by without a segment generator")))
-          (unless (and (nth 2 seg) (nth 3 seg) (nth 3 gen))
+          ;; `lo.. by step' leaves the upper bound open; the loop runs
+          ;; until a second generator or a break ends it.
+          (unless (and (nth 2 seg) (nth 3 gen))
             (signal 'termlisp-aldor-error
                     '("malformed segment generator")))
           (list (nth 2 seg) (nth 3 seg) (nth 3 gen))))))))
@@ -3180,7 +3783,8 @@ Apply(`by', seg, s)."
 The direction is taken from the step's runtime sign so that `by'
 generators of either direction work; the default step is +1."
   (let* ((lo-ir (tl-aldor--lower-expr abn (nth 0 segment) frame))
-         (hi-ir (tl-aldor--lower-expr abn (nth 1 segment) frame))
+         (hi-node (nth 1 segment))
+         (hi-ir (and hi-node (tl-aldor--lower-expr abn hi-node frame)))
          (st-ir (if (nth 2 segment)
                     (tl-aldor--lower-expr abn (nth 2 segment) frame)
                   1))
@@ -3189,11 +3793,13 @@ generators of either direction work; the default step is +1."
          (body-ir (tl-aldor--filter-wrap abn filter body-ir frame1))
          (body-ir (tl-aldor--wrap-iterate body body-ir))
          (while-form
-          `(While (<= (* %sgn (- ,var %hi)) 0)
+          `(While ,(if hi-ir
+                       `(<= (* %sgn (- ,var %hi)) 0)
+                     'True)
              ,body-ir
              (Setq ,var (+ ,var %st)))))
     `(Let ((,var ,lo-ir)
-           (%hi ,hi-ir)
+           ,@(when hi-ir (list (list '%hi hi-ir)))
            (%st ,st-ir)
            (%sgn (if (< %st 0) -1 1)))
        ,(tl-aldor--wrap-break body while-form))))
@@ -3301,13 +3907,19 @@ The elements are produced in generator order."
              (loop
               (if segment
                   (let* ((lo-ir (tl-aldor--lower-expr abn (nth 0 segment) frame1))
-                         (hi-ir (tl-aldor--lower-expr abn (nth 1 segment) frame1))
+                         (hi-node (nth 1 segment))
+                         (hi-ir (and hi-node
+                                     (tl-aldor--lower-expr abn hi-node frame1)))
                          (st-ir (if (nth 2 segment)
                                     (tl-aldor--lower-expr abn (nth 2 segment) frame1)
                                   1)))
-                    `(Let ((,var ,lo-ir) (%hi ,hi-ir) (%st ,st-ir)
+                    `(Let ((,var ,lo-ir)
+                           ,@(when hi-ir (list (list '%hi hi-ir)))
+                           (%st ,st-ir)
                            (%sgn (if (< %st 0) -1 1)))
-                       (While (<= (* %sgn (- ,var %hi)) 0)
+                       (While ,(if hi-ir
+                                   `(<= (* %sgn (- ,var %hi)) 0)
+                                 'True)
                          ,step-ir
                          (Setq ,var (+ ,var %st)))))
                 (let* ((gen-ir (tl-aldor--lower-expr-gen abn gen frame1))
@@ -3362,15 +3974,42 @@ rejected."
         ((lower (frame expr) (tl-aldor--lower-expr abn expr frame))
        (run (elems frame locals)
          (unless elems
-           (signal 'termlisp-aldor-error
-                   '("Sequence without a final value")))
+           ;; `{}' is the unit value; a nested block can legitimately
+           ;; end without an expression.
+           (cl-return-from run nil))
          (let ((elem (car elems))
                (rest (cdr elems)))
+           ;; A `free' declaration names shared domain state; its bare
+           ;; form has no effect, and an initialized write goes to the
+           ;; shared cell rather than a fresh local.
+           (when (tl-abn-node-p elem 'Free)
+             (let ((inner (nth 1 elem)))
+               (cond
+                ((memq (car-safe inner) '(Comma Declare Id))
+                 (cl-return-from run (run rest frame locals)))
+                ((and (tl-abn-node-p inner 'Assign)
+                      (let* ((lhs (nth 1 inner))
+                             (name (if (tl-abn-node-p lhs 'Declare)
+                                       (tl-aldor--decl-name lhs)
+                                     (and (tl-abn-node-p lhs 'Id)
+                                          (tl-abn-id-name lhs)))))
+                        (and name (assq name tl-aldor--domain-vars))))
+                 (let* ((lhs (nth 1 inner))
+                        (name (if (tl-abn-node-p lhs 'Declare)
+                                  (tl-aldor--decl-name lhs)
+                                (tl-abn-id-name lhs)))
+                        (cell (cdr (assq name tl-aldor--domain-vars)))
+                        (rhs (lower frame (nth 2 inner))))
+                   (cl-return-from run
+                     (if rest
+                         `(Seq (FieldSet ,cell 0 ,rhs)
+                               ,(run rest frame locals))
+                       `(FieldSet ,cell 0 ,rhs))))))))
            ;; Wrappers that carry no semantics of their own.
            (while (and (consp elem)
                        (memq (car elem)
                              '(Paren Do Documented Hide Fix Builtin
-                               Default DDefine)))
+                               Default DDefine Free Fluid Nothing)))
              (setq elem (nth 1 elem)))
            (cond
              ((tl-abn-node-p elem 'Local)
@@ -3437,15 +4076,27 @@ rejected."
                                   `(Seq (Setq ,name ,rhs)
                                         ,(run rest frame locals))
                                 `(Setq ,name ,rhs)))
-                           (run rest
-                                (cons (cons name
-                                            (tl-aldor--wrap-array-literal
-                                             abn decl rhs-node
-                                             (if (tl-aldor--type-expr-p rhs-node)
-                                                 (tl-aldor--type-value)
-                                               (lower frame rhs-node))))
-                                      frame)
-                                (cons name locals)))))))))))
+                           (let ((rhs (tl-aldor--wrap-array-literal
+                                       abn decl rhs-node
+                                       (if (tl-aldor--type-expr-p rhs-node)
+                                           (tl-aldor--type-value)
+                                         (lower frame rhs-node)))))
+                             (if rest
+                                 (if (and (tl-aldor--stable-rhs-p rhs-node)
+                                          (not (tl-aldor--handle-type-head-p
+                                                (tl-aldor--sefo-head-name
+                                                 abn (nth 2 decl)))))
+                                     (run rest
+                                          (cons (cons name rhs) frame)
+                                          (cons name locals))
+                                   ;; A handle or mutable value must be
+                                   ;; bound once so later writes reach
+                                   ;; the same object.
+                                   `(Let ((,name ,rhs))
+                                      ,(run rest
+                                            (cons (cons name name) frame)
+                                            (cons name locals))))
+                               rhs)))))))))))
              ((tl-abn-node-p elem 'Assign)
               (let ((lhs (nth 1 elem)))
                 (cond
@@ -3496,6 +4147,13 @@ rejected."
                           `(Seq (Setq ,name ,rhs)
                                 ,(run rest frame locals))
                         `(Setq ,name ,rhs)))
+                     ;; A domain-level variable: write its shared cell.
+                     ((cdr (assq name tl-aldor--domain-vars))
+                      (let ((cell (cdr (assq name tl-aldor--domain-vars))))
+                        (if rest
+                            `(Seq (FieldSet ,cell 0 ,rhs)
+                                  ,(run rest frame locals))
+                          `(FieldSet ,cell 0 ,rhs))))
                      ;; A call whose result must be evaluated once, in
                      ;; order, becomes a real variable.
                      ((and rest (not (tl-aldor--stable-rhs-p (nth 2 elem))))
@@ -3532,15 +4190,20 @@ rejected."
                             (hit (and rname (assq rname frame)))
                             (field-p (memq ty-name '(Record Union)))
                             (array-p (memq ty-name
-                                           '(PrimitiveArray Array Vector String))))
-                       (unless (and rname hit (or field-p array-p))
+                                           '(PrimitiveArray Array Vector String)))
+                            (set-op (and (not field-p) (not array-p)
+                                         (tl-aldor--element-op-target
+                                          abn recv 'set! 3))))
+                       (unless (or (and rname hit (or field-p array-p))
+                                   set-op)
                          (signal 'termlisp-aldor-error
                                  (list (format
-                                        "Unsupported assignment target %S (rname %S hit %S type %S)"
-                                        recv rname hit ty-name))))
+                                        "Unsupported assignment target %S"
+                                        recv))))
                        (let* ((rhs (lower frame (nth 2 elem)))
-                             (identity (eq (cdr hit) rname)))
-                        (if field-p
+                             (identity (and hit (eq (cdr hit) rname))))
+                        (cond
+                         (field-p
                             (let* ((tag (cadr kids))
                                    (tag-name (and (tl-abn-node-p tag 'Id)
                                                   (tl-abn-id-name tag)))
@@ -3565,7 +4228,27 @@ rejected."
                                   (run rest
                                        (cons (cons rname write) frame)
                                        locals))
-                                 (t write))))
+                                 (t write)))))
+                         (set-op
+                          (let* ((plain (tl-abn-node-p recv 'Id))
+                                 (recv-ir (if identity
+                                              rname
+                                            (lower frame recv)))
+                                 (write (list set-op recv-ir
+                                              (lower frame (cadr kids))
+                                              rhs)))
+                            (cond
+                             ((or identity (not plain))
+                              (if rest
+                                  `(Seq ,write ,(run rest frame locals))
+                                write))
+                             (rest
+                              `(Let ((,rname ,(cdr hit))) ,write
+                                 ,(run rest
+                                       (cons (cons rname rname) frame)
+                                       (cons rname locals))))
+                             (t `(Let ((,rname ,(cdr hit))) ,write)))))
+                         (t
                            ;; Array element: mutate the value in place.
                            ;; A nested receiver (`f(i)(j) := v') lowers
                            ;; the target array expression directly; a
@@ -3590,7 +4273,7 @@ rejected."
                                   ,(run rest
                                         (cons (cons rname rname) frame)
                                         (cons rname locals))))
-                              (t `(Let ((,rname ,(cdr hit))) ,write)))))))))
+                              (t `(Let ((,rname ,(cdr hit))) ,write))))))))))
                  ;; Multiple assignment `(a, b) := (e1, e2)': every
                  ;; right-hand side is evaluated against the old
                  ;; bindings, then real variables are written and
@@ -3598,25 +4281,28 @@ rejected."
                  ((tl-abn-node-p lhs 'Comma)
                   (let* ((targets (cdr lhs))
                          (rhs (nth 2 elem))
-                         (rhs-tuple-p (tl-abn-node-p rhs 'Comma)))
+                         (rhs-tuple-p (tl-abn-node-p rhs 'Comma))
+                         (names
+                          (mapcar
+                           (lambda (target)
+                             (let ((node (if (tl-abn-node-p target 'Declare)
+                                             (nth 1 target)
+                                           target)))
+                               (and (tl-abn-node-p node 'Id)
+                                    (tl-abn-id-name node))))
+                           targets)))
                     (unless (and targets
-                                 (cl-every (lambda (n)
-                                             (tl-abn-node-p n 'Id))
-                                           targets)
+                                 (cl-every #'identity names)
                                  (or rhs-tuple-p (consp rhs))
                                  (or (not rhs-tuple-p)
                                      (= (length targets)
                                         (length (cdr rhs)))))
                       (signal 'termlisp-aldor-error
                               '("Unsupported assignment target")))
-                    (let* ((names (mapcar #'tl-abn-id-name targets))
-                           (temps (cl-loop for i from 0
+                    (let* ((temps (cl-loop for i from 0
                                            below (length targets)
                                            collect
                                            (intern (format "%%ta%d" i)))))
-                      (when (memq nil names)
-                        (signal 'termlisp-aldor-error
-                                '("Assignment without a name")))
                       (let ((frame1 frame)
                             (locals1 locals)
                             (setqs nil))
@@ -3682,7 +4368,11 @@ rejected."
                       ((tl-abn-node-p value 'Lambda)
                        (let ((ir (tl-aldor--lower-lambda abn value frame)))
                          (if rest
-                             `(Let ((,name ,ir))
+                             ;; Bind before building the closure so a
+                             ;; recursive local can call itself; Emacs
+                             ;; Lisp `let' alone would not capture it.
+                             `(Let ((,name nil))
+                                (Setq ,name ,ir)
                                 ,(run rest
                                       (cons (cons name name) frame)
                                       (cons name locals)))

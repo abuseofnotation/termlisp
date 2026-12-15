@@ -1737,13 +1737,16 @@ The scope pass then splices the declarations the source actually writes
 lambda, the result of an application whose head has an arrow type, and
 a bracket value whose binding declares a `Record` or `Union`.
 Together these cover the five lowering sites inventoried under B1 in
-`TODO.md`.  General unification is still out of scope, so an application
-whose head has no recoverable type is refused by name and position
-rather than guessed.  With `:fallback t`, the reference `-Fabn`
-compiler then runs and `tl-aldor--last-fallback-reason` records why.
-The oracle test compares the built-in and reference lowerings on
-fixtures with and without macros; `TODO.md` records the remaining
-archive and inference work.
+`TODO.md`.  `import from` bindings and names exported from installed
+libraries come from the `.asy` export summaries read by
+`termlisp-aldor-asy.el`, so a domain's exported names and types resolve
+without loading `.ao` archive bodies.  General unification is still out
+of scope, so an application whose head has no recoverable type is
+refused by name and position rather than guessed.  With `:fallback t`,
+the reference `-Fabn` compiler then runs and
+`tl-aldor--last-fallback-reason` records why.  The oracle test compares
+the built-in and reference lowerings on fixtures with and without
+macros; `TODO.md` records the remaining inference work.
 
 On `dev`, `make corpus` runs both corpus-wide checks in one command.
 It compares `tl-aldor-parse-sexpr` with `aldor -Fap` for all 88 files
@@ -1751,12 +1754,10 @@ under `aldor/lib/aldor/src` and reports the first difference with its
 file, position and subterms.  The same run then parses, expands
 macros, annotates scopes, lowers, emits and byte-compiles every file in
 process; a refusal is reported with its stage and position and the run
-continues.  All 88 files currently match the reference parse.  Twenty
-lower and compile; the other 68 are refused at scope (64, for names
-exported only from `.ao` archives) or at lower (4, for archive or
-runtime names), so a parse difference is the only condition that fails
-this target.  Set `TERMLISP_ALDOR_CORPUS` to point the harness at
-another source tree.
+continues.  All 88 files currently match the reference parse and lower
+and byte-compile against the installed `.asy` exports, so a parse
+difference is the only condition that fails this target.  Set
+`TERMLISP_ALDOR_CORPUS` to point the harness at another source tree.
 
 #### Using the parse front end
 
@@ -1801,9 +1802,10 @@ because recovery needs a token stream.
 The built-in path needs no `aldor` executable for the stages it covers;
 the reference path and any fallback still need `aldor` and a FriCAS
 algebra directory (`tl-aldor-available-p` reports both).  Neither path
-loads `#library` archives; the built-in path expands source macros but
-does not recover a type that neither the source nor its expression
-shape supplies.  Those are named limits rather than silent
+loads `#library` `.ao` archive bodies; the built-in path reads installed
+`.asy` export summaries for imported names and types and expands source
+macros, but does not recover a type that neither the source nor its
+expression shape supplies.  Those are named limits rather than silent
 approximations.
 
 On `dev`, `make bench` parses a generated source and prints token and

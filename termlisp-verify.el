@@ -40,6 +40,13 @@
 (defconst tl-verify--loop-tags '(tl-loop-break tl-loop-next)
   "Catch tags that delimit a lowered loop.")
 
+(defvar tl-verify-externals nil
+  "Hash table of function names supplied by an imported archive.
+A caller that lowers against a library the front end does not link
+binds this around `tl-verify-program'; a name in the table is accepted
+as a call target with unknown arity, the way an external declaration
+is.")
+
 (defun tl-verify--position (name positions)
   "Return the (FILE LINE COL) position recorded for NAME in POSITIONS."
   (when positions
@@ -121,6 +128,7 @@ ARITY is an integer, or `(:rest MIN)' for a variadic clause."
 CTX records the program's definitions and constructors."
   (or (gethash name (tl-verify-ctx-functions ctx))
       (gethash name (tl-verify-ctx-constructors ctx))
+      (and tl-verify-externals (gethash name tl-verify-externals))
       (memq name tl-verify--builtins)
       (fboundp name)
       (special-form-p name)))

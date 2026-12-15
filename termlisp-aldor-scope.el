@@ -26,6 +26,7 @@
 
 (require 'cl-lib)
 (require 'termlisp-abn)
+(require 'termlisp-aldor-asy)
 
 (defun tl-aldor-scope--canonical-name (name)
   "Return NAME as the `-Fabn' reader writes it.
@@ -100,18 +101,30 @@ name-only syme still gains the written type when one is available."
           (let ((srcpos (tl-abn-id-srcpos id)))
             (when srcpos
               (push (cons 'srcpos srcpos) new)))
+          (when entry
+            (push (cons 'bound t) new))
           (when type
             (push (cons 'type type) new))
           (setcdr id (append (cdr id) (list (cons 'syme new))))))
-       ((and type (not (assq 'type syme)))
-        (setcdr id
-                (mapcar (lambda (ann)
-                          (if (eq (car-safe ann) 'syme)
-                              (cons 'syme
-                                    (append (cdr ann)
-                                            (list (cons 'type type))))
-                            ann))
-                        (cdr id)))))))
+       (t
+        (when (and entry (not (assq 'bound syme)))
+          (setcdr id
+                  (mapcar (lambda (ann)
+                            (if (eq (car-safe ann) 'syme)
+                                (cons 'syme
+                                      (append (cdr ann)
+                                              (list (cons 'bound t))))
+                              ann))
+                          (cdr id))))
+        (when (and type (not (assq 'type syme)))
+          (setcdr id
+                  (mapcar (lambda (ann)
+                            (if (eq (car-safe ann) 'syme)
+                                (cons 'syme
+                                      (append (cdr ann)
+                                              (list (cons 'type type))))
+                              ann))
+                          (cdr id))))))))
   id)
 
 (defun tl-aldor-scope--unwrap (type)
@@ -119,6 +132,37 @@ name-only syme still gains the written type when one is available."
   (while (memq (car-safe type) '(Define Label Declare))
     (setq type (nth 2 type)))
   type)
+
+(defvar tl-aldor-scope--external-names nil
+  "Hash table of names that come from an import rather than this file.
+The lowering emits such a name as a call, but the IR verifier cannot
+see a definition for it; `tl-aldor-source' accepts this table as its
+external set.  The scope pass resets it on every run.")
+
+(defun tl-aldor-scope-external-names ()
+  "Return the hash table of imported names recorded by the last pass."
+  (or tl-aldor-scope--external-names
+      (make-hash-table :test #'eq)))
+
+(defun tl-aldor-scope--note-external (name)
+  "Record NAME as supplied by an import."
+  (when (and name tl-aldor-scope--external-names)
+    (puthash name t tl-aldor-scope--external-names))
+  name)
+
+(defun tl-aldor-scope--import-domain (node)
+  "Return the domain named by the import NODE, or nil.
+`import from D' keeps D in the second child; a qualified or applied
+domain is reduced to its head name."
+  (when (eq (car-safe node) 'Import)
+    (let ((domain (nth 2 node)))
+      (while (memq (car-safe domain) '(Qualify RestrictTo PretendTo))
+        (setq domain (nth 1 domain)))
+      (cond
+       ((tl-abn-node-p domain 'Id) (tl-abn-id-name domain))
+       ((tl-abn-node-p domain 'Apply)
+        (let ((head (nth 1 domain)))
+          (and (tl-abn-node-p head 'Id) (tl-abn-id-name head))))))))
 
 (defvar tl-aldor-scope--node-types nil
   "Hash table from expression nodes to inferred types.
@@ -207,8 +251,10 @@ Anything else stays untyped instead of being guessed."
         (tl-aldor-scope--infer-type (nth 2 node) env globals))
        ((memq (car node) '(Test Exit Return))
         (tl-aldor-scope--infer-type (nth 1 node) env globals))
-       ((memq (car node) '(PretendTo RestrictTo CoerceTo))
-        (tl-aldor-scope--infer-type (nth 2 node) env globals))
+       ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
+        ;; The second operand is the target type; the value's static
+        ;; type is that type, not the source's.
+        (nth 2 node))
        ((eq (car node) 'Assign)
         (tl-aldor-scope--infer-type (nth 2 node) env globals))
        ((eq (car node) 'Apply)
@@ -363,7 +409,21 @@ under `With'/`Add' are not file-scope names and are not collected."
     ;; and types need no archive: bind them for the following forms.
     (dolist (decl (tl-aldor-scope--import-declares node))
       (let ((entry (tl-aldor-scope--binding decl)))
-        (when entry (setq env (cons entry env)))))
+        (when entry
+          (tl-aldor-scope--note-external (car entry))
+          (setq env (cons entry env)))))
+    ;; `import from D' writes no list: D's exports come from its
+    ;; installed `.asy' summary.  An explicit list does not import the
+    ;; rest of D, so only the bare form consults the archive.
+    (when (and (eq (car node) 'Import)
+               (let ((list (nth 1 node)))
+                 (or (null list)
+                     (tl-abn-node-p list 'Nothing))))
+      (dolist (entry (tl-aldor-asy-exports
+                      (tl-aldor-scope--import-domain node)))
+        (unless (assq (car entry) env)
+          (tl-aldor-scope--note-external (car entry))
+          (setq env (cons entry env)))))
     env)
    ((and (tl-abn-node-p node 'Assign)
          (tl-abn-node-p (nth 1 node) 'Declare))
@@ -377,7 +437,69 @@ under `With'/`Add' are not file-scope names and are not collected."
       (if (and name type)
           (cons (cons name (cons (tl-abn-id-srcpos id) type)) env)
         env)))
+   ((and (tl-abn-node-p node 'Assign)
+         (tl-abn-node-p (nth 1 node) 'Comma))
+    ;; `(a, b) := e' binds every target for the rest of the sequence.
+    ;; The tuple's component types are not recoverable without the
+    ;; right-hand side's Record shape, so the entries carry the source
+    ;; position only; the lowerer still destructures the value itself.
+    (dolist (target (cdr (nth 1 node)))
+      (let ((name (and (tl-abn-node-p target 'Id)
+                       (tl-abn-id-name target))))
+        (when name
+          (setq env (cons (cons name
+                                (cons (tl-abn-id-srcpos target) nil))
+                          env)))))
+    env)
    (t env)))
+
+(defun tl-aldor-scope--literal-list-type (node env globals)
+  "Return the `List E' type of a bracket literal NODE, or nil.
+The elements of a literal list have one type even when the literal
+appears in a loop generator, where no written type reaches the node.
+ENV and GLOBALS resolve the element type names."
+  (when (and (tl-abn-node-p node 'Apply)
+             (let ((head (nth 1 node)))
+               (and (tl-abn-node-p head 'Id)
+                    (eq (tl-abn-id-name head) 'bracket))))
+    (let ((first (nth 2 node)))
+      (let ((elt (or (tl-aldor-scope--literal-list-type first env globals)
+                     (tl-aldor-scope--infer-type first env globals))))
+        (and elt
+             (list 'Apply
+                   (list 'Id (cons 'name 'List))
+                   elt))))))
+
+(defun tl-aldor-scope--generator-element-type (gen env globals)
+  "Return the element type produced by generator GEN under ENV and GLOBALS, or nil."
+  (or (tl-aldor-scope--literal-list-type gen env globals)
+      (let ((ty (tl-aldor-scope--unwrap
+                 (tl-aldor-scope--infer-type gen env globals))))
+        (when (and (tl-abn-node-p ty 'Apply)
+                   (tl-abn-node-p (nth 1 ty) 'Id)
+                   (eq (tl-abn-id-name (nth 1 ty)) 'List))
+          (nth 2 ty)))))
+
+(defun tl-aldor-scope--bind-generator (iter env globals)
+  "Walk the For ITER and return ENV extended with its loop variable.
+The generator's element type types every reference to the variable in
+the loop body, so a selector such as `l.0' resolves to `apply$List'.
+GLOBALS resolves the type names in ITER."
+  (let* ((lhs0 (nth 1 iter))
+         (lhs (if (tl-abn-node-p lhs0 'Free) (nth 1 lhs0) lhs0))
+         (gen (nth 2 iter))
+         (filter (nth 3 iter)))
+    (tl-aldor-scope--walk lhs env globals)
+    (tl-aldor-scope--walk gen env globals)
+    (when filter
+      (tl-aldor-scope--walk filter env globals))
+    (let* ((name (and (tl-abn-node-p lhs 'Id) (tl-abn-id-name lhs)))
+           (type (tl-aldor-scope--generator-element-type gen env globals)))
+      (if name
+          (let ((entry (cons name (cons (tl-abn-id-srcpos lhs) type))))
+            (tl-aldor-scope--annotate lhs entry)
+            (cons entry env))
+        env))))
 
 (defun tl-aldor-scope--walk (node env globals)
   "Annotate NODE with the lexical ENV and file-scope GLOBALS."
@@ -469,6 +591,48 @@ under `With'/`Add' are not file-scope names and are not collected."
       (tl-aldor-scope--walk (nth 2 node) inner globals))
     (tl-aldor-scope--note-type
      node (tl-aldor-scope--infer-type node env globals)))
+   ((eq (car node) 'Exit)
+    ;; `(Exit (Test (Has T (with { op: ... }))) value)': the value runs
+    ;; only when T has the category, and may call the names declared
+    ;; there.  They are dynamic methods of T, so they are external.
+    (let* ((cond-node (nth 1 node))
+           (test (if (tl-abn-node-p cond-node 'Test)
+                     (nth 1 cond-node)
+                   cond-node))
+           (has (and (tl-abn-node-p test 'Has) (nth 2 test)))
+           (local env))
+      (when (tl-abn-node-p has 'With)
+        (dolist (decl (tl-aldor-scope--declares (nth 2 has)))
+          (let ((entry (tl-aldor-scope--binding decl)))
+            (when entry
+              (tl-aldor-scope--note-external (car entry))
+              (setq local (cons entry local))))))
+      (tl-aldor-scope--walk (nth 1 node) env globals)
+      (when (nth 2 node)
+        (tl-aldor-scope--walk (nth 2 node) local globals)))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals)))
+   ((eq (car node) 'Repeat)
+    ;; A generator binds its variable for the loop body; the type comes
+    ;; from the generator's elements (or a literal list's elements).
+    (let ((local env))
+      (dolist (iter (nthcdr 2 node))
+        (if (tl-abn-node-p iter 'For)
+            (setq local (tl-aldor-scope--bind-generator iter local globals))
+          (tl-aldor-scope--walk iter local globals)))
+      (tl-aldor-scope--walk (nth 1 node) local globals))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals)))
+   ((eq (car node) 'Collect)
+    (let* ((for (nth 2 node))
+           (local (if (tl-abn-node-p for 'For)
+                      (tl-aldor-scope--bind-generator for env globals)
+                    env)))
+      (unless (tl-abn-node-p for 'For)
+        (tl-aldor-scope--walk for env globals))
+      (tl-aldor-scope--walk (nth 1 node) local globals))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals)))
    ((memq (car node) '(Import ForeignImport Builtin))
     (dolist (decl (tl-aldor-scope--import-declares node))
       (tl-aldor-scope--walk-type (nth 2 decl) globals env)
@@ -513,6 +677,7 @@ have no Id to hang a syme on are kept in
   (let ((tree (tl-aldor-scope-canonicalize tree)))
     (let ((globals (tl-aldor-scope--collect tree nil)))
       (setq tl-aldor-scope--node-types (make-hash-table :test #'eq))
+      (setq tl-aldor-scope--external-names (make-hash-table :test #'eq))
       (tl-aldor-scope--walk tree globals globals))
     tree))
 

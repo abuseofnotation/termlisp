@@ -3,17 +3,17 @@
 This is the project's non-code record: the gates a change must hold, the
 decisions that are settled, and a compact summary of the work that brought
 the tree here.  The long round-by-round narratives live in git history.
-The source-level macro expansion and written-type halves of the
-front-end plan are implemented; what remains is archive-backed binding,
-general unification and the corpus lowering target.  Everything landed
-is pinned by the gates below.  New work should be added beside the open
-items with its acceptance criteria.
+The source-level macro expansion, written-type, `.asy` export-binding
+and corpus lowering halves of the front-end plan are implemented; what
+remains is `.ao` archive bodies, general unification and a few lowering
+corners.  Everything landed is pinned by the gates below.  New work
+should be added beside the open items with its acceptance criteria.
 
 ## Standing gates
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1186/1186.
+- `make test` — the full ERT suite, currently 1193/1193.
 - `make gates` — the remaining gates in one command: 0 byte-compile
   warnings, no new normalized checkdoc warning against
   `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
@@ -343,20 +343,20 @@ Status of the B and C tracks:
 - **B5 -- full differential corpus.**  Complete for the parse tree:
   `tl-aldor-parse-sexpr` equals `aldor -Fap` on all 88 corpus files, and
   `make corpus` reports the first difference with file, position and
-  the two subterms.  Comparing every *lowered* file still needs the
-  `.ao` archives, which a parse-only front end does not load.
+  the two subterms.  Lowering resolves exported names from the installed
+  `.asy` summaries; `.ao` archive bodies are still not loaded.
 - **C1/C2 -- full binding and inference.**  `import from` and
-  parameterized domain instantiation now resolve in the built-in path.
-  The remaining differences are the archive-loaded prelude bindings and
-  general unification, not the syntax.
+  parameterized domain instantiation resolve in the built-in path,
+  drawing exported names and types from installed `.asy` summaries.
+  The remaining differences are `.ao`-only bodies and general
+  unification, not the syntax.
 - **C5 -- corpus lowering target.**  `make corpus` parses all 88
   files, runs macro expansion, scope annotation, lowering, emission and
   byte-compilation in process, and reports every refused file by stage
-  and position without aborting.  It currently accepts 20 files and
-  refuses 68: 64 at scope for names exported only from `.ao` archives,
-  and 4 at lower for archive or runtime names (`ArrSet`, `BoolFalse`,
-  `stoGc`, `gcTimer`).  A parse difference or parse error fails the
-  target; refusals are reported limitations, not failures.
+  and position without aborting.  All 88 files currently lower and
+  byte-compile against the installed `.asy` exports.  A parse
+  difference or parse error fails the target; any refusal is reported
+  as a limitation, not a failure.
 
 The property suite (token spans, token roundtrip, parse idempotence, a
 seeded punctuation fuzz) and the parse-time guard run under `make test`;
