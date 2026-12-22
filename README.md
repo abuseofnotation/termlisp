@@ -1746,7 +1746,8 @@ refused by name and position rather than guessed.  With `:fallback t`,
 the reference `-Fabn` compiler then runs and
 `tl-aldor--last-fallback-reason` records why.  The oracle test compares
 the built-in and reference lowerings on fixtures with and without
-macros; `TODO.md` records the remaining inference work.
+macros, and on a fixture with a category default, an `extend` and an
+`#include "fricas"`; `TODO.md` records the remaining inference work.
 
 On `dev`, `make corpus` runs both corpus-wide checks in one command.
 It compares `tl-aldor-parse-sexpr` with `aldor -Fap` for all 88 files
@@ -1754,10 +1755,27 @@ under `aldor/lib/aldor/src` and reports the first difference with its
 file, position and subterms.  The same run then parses, expands
 macros, annotates scopes, lowers, emits and byte-compiles every file in
 process; a refusal is reported with its stage and position and the run
-continues.  All 88 files currently match the reference parse and lower
-and byte-compile against the installed `.asy` exports, so a parse
-difference is the only condition that fails this target.  Set
-`TERMLISP_ALDOR_CORPUS` to point the harness at another source tree.
+continues.  All 88 files currently parse to the reference tree, and all
+88 lower, emit and byte-compile in process against the installed `.asy`
+exports, so a parse difference is the only condition that fails this
+target.
+
+The same run also lowers the reference `aldor -Fabn` ABN of every file
+and compares it with the built-in lowering.  Fresh generator
+temporaries are renamed before the comparison because their numeric
+suffixes record allocation order, not meaning.  Lowering matches on 83
+of the 88 files with 0 differences; the other five fail in the
+reference compiler before a reference lowering exists.  Those failures
+are `aldor_gloopd.as` (the reference rejects the `extend List(T)' `<<'
+declaration because `T' lacks `OutputType` or `PrimitiveType'),
+`base/sal_iterable.as` and `base/sal_syntax.as` (the reference
+`aldor.as' fails with `No meaning for identifier Boolean', and
+`sal_syntax.as' then faults), and `lisp/sal_sexpr.as` and
+`util/sal_fname.as` (the reference `aldorio.as' fails on `File' and
+`WriterManipulator').  The report prints the stage and the known cause
+for each of these files, and a new difference is never silently
+accepted.  Set `TERMLISP_ALDOR_CORPUS` to point the harness at another
+source tree.
 
 #### Using the parse front end
 
@@ -1991,7 +2009,7 @@ make clean     ; remove .elc files
 ```
 
 The ERT suite, the extra gates and the benchmark live on `dev`: `make
-test` runs the 1186 tests, `make gates` runs the byte-compile,
+test` runs the 1211 tests, `make gates` runs the byte-compile,
 checkdoc-baseline, reader, autoload-prefix and kind-oracle checks in one
 command, and `make bench` prints parse throughput.
 

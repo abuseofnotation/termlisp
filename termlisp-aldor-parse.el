@@ -21,10 +21,13 @@
 ;;
 ;; The expression layers mirror the grammar: `and'/`or', relations,
 ;; segments, additive, quotient, multiplicative, power, coercions,
-;; arrows, qualification, `with'/`add' and finally application.
+;; arrows (both `+->' and the packed `+->*'), qualification,
+;; `with'/`add' and finally application.
 ;;
-;; Pile mode (`#pile') and the macro/import normalisations are not
-;; implemented yet; the lexer refuses `#pile' by name.
+;; Pile mode (`#pile') is resolved before this pass by the linear
+;; layout (`termlisp-aldor-linear'); macros and imports are normalised
+;; afterwards by `termlisp-aldor-macro' and `termlisp-aldor-scope'.
+;; This pass therefore sees ordinary, already-indented item lists.
 
 ;;; Code:
 

@@ -154,7 +154,6 @@ termlisp-numeric.el: Open parenthesis in column 0 should be escaped
 termlisp-numeric.el: Open parenthesis in column 0 should be escaped
 termlisp-pattern.el: Argument ‘bindings’ should appear (as BINDINGS) in the doc string
 termlisp-reader.el: Argument ‘radix’ should appear (as RADIX) in the doc string
-termlisp-resolve.el: Argument ‘n’ should appear (as N) in the doc string
 termlisp-types.el: Argument ‘a’ should appear (as A) in the doc string
 termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string
 termlisp-types.el: Argument ‘env’ should appear (as ENV) in the doc string

@@ -21,10 +21,19 @@
 
 (defun tl-scheme-nth-param (scheme n)
   "Return the N-th parameter type node of arrow scheme SCHEME, or nil.
-The scheme is instantiated so its quantified variables become fresh."
-  (let ((ty (car (tl-instantiate-scheme scheme))))
-    (when (and (tl-tcon-p ty) (eq (tl-tcon-name ty) '->))
-      (nth n (tl-tcon-args ty)))))
+The scheme is instantiated so its quantified variables become fresh.
+Curried arrow chains are followed to parameter N."
+  (let ((ty (car (tl-instantiate-scheme scheme)))
+        (i n))
+    (while (and (> i 0)
+                (tl-tcon-p ty)
+                (eq (tl-tcon-name ty) '->))
+      (setq ty (nth 1 (tl-tcon-args ty))
+            i (1- i)))
+    (when (and (= i 0)
+               (tl-tcon-p ty)
+               (eq (tl-tcon-name ty) '->))
+      (car (tl-tcon-args ty)))))
 
 (defun tl-scheme-first-param (scheme)
   "Return the first parameter type node of arrow scheme SCHEME, or nil."

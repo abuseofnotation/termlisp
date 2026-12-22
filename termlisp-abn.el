@@ -74,14 +74,28 @@ escape then recovers the name."
             (setq i (min (1+ i) n))
             (push (substring text start i) out)))
          ((eq c ?|)
-          (let ((close (cl-position ?| text :start (1+ i))))
-            (if close
+          (let ((j (1+ i)))
+            (if (cl-position ?| text :start j)
                 (progn
-                  (let ((k (1+ i)))
-                    (while (< k close)
-                      (push (string ?\\ (aref text k)) out)
-                      (setq k (1+ k))))
-                  (setq i (1+ close)))
+                  ;; Inside the bars the compiler doubles a backslash
+                  ;; (`|/\\|' for the name `/\'); unescape each
+                  ;; backslash pair before re-escaping for the reader.
+                  (let ((done nil))
+                    (while (not done)
+                      (cond
+                       ((>= j n)
+                        (setq done t))
+                       ((eq (aref text j) ?\\)
+                        (when (< (1+ j) n)
+                          (push (string ?\\ (aref text (1+ j))) out))
+                        (setq j (+ j 2)))
+                       ((eq (aref text j) ?|)
+                        (setq done t)
+                        (setq j (1+ j)))
+                       (t
+                        (push (string ?\\ (aref text j)) out)
+                        (setq j (1+ j))))))
+                  (setq i j))
               (push "|" out)
               (setq i (1+ i)))))
          ((eq c ?\\)

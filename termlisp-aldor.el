@@ -186,7 +186,7 @@ NAME is the Aldor name; PARAMS maps parameter names to constraints;
 CATEGORY is the implemented or inherited category; CATEGORY-P is true
 for a category; EXPORTS, DEFS and DEFAULTS are alists keyed by
 operation name; EXTENSIONS lists `extend' definitions."
-  name params category category-p exports defs defaults extensions)
+  name params category category-p exports defs defaults extensions imports)
 
 (cl-defstruct (tl-aldor-instance (:constructor tl-aldor-instance--make)
                                  (:copier nil))
@@ -214,6 +214,10 @@ operation name to its emitted symbol."
   "Hash from an emitted top-level name to its Aldor source position.")
 (defvar tl-aldor--last-positions nil
   "The position table of the most recent `tl-aldor-lower' call.")
+(defvar tl-aldor--current-abn nil
+  "The `tl-abn' struct currently being lowered.
+Syme exporter cells point at type sefos, so resolving an exported
+operation's owner needs the sefo table of the tree being lowered.")
 
 (defun tl-aldor--id-srcpos (id)
   "Return the source position of Id ID, from its syme or its own cell."
@@ -300,6 +304,26 @@ the `with' block or `Category'."
         ((tl-abn-node-p body 'Sequence)
          (cl-mapcan #'tl-aldor--type-elements (cdr body)))
         (t (list body))))
+
+(defun tl-aldor--body-imports (body)
+  "Return the Import nodes directly visible in a domain BODY.
+Imports written at the body level, including those under a top-level
+`Local' or `Sequence', are visible to every method, so their bindings
+join the instance environment.  Method-local imports stay local and
+are handled by the statement lowering."
+  (let (out)
+    (cl-labels
+        ((walk (el)
+           (cond
+            ((null el) nil)
+            ((tl-abn-node-p el 'Import) (push el out))
+            ((tl-abn-node-p el 'Local)
+             (walk (nth 1 el)))
+            ((tl-abn-node-p el 'Sequence)
+             (dolist (child (cdr el)) (walk child))))))
+      (dolist (el (tl-aldor--type-elements body))
+        (walk el)))
+    (nreverse out)))
 
 (defun tl-aldor--with-parts (body)
   "Return (EXPORTS . DEFAULTS) declared by a `with' BODY.
@@ -393,7 +417,8 @@ ABN holds the resolved tables."
                          defs)
            :defaults (mapcar (lambda (d) (cons (tl-aldor--define-op-name d) d))
                              defaults)
-           :extensions nil))))))
+           :extensions nil
+           :imports (tl-aldor--body-imports body)))))))
 
 (defun tl-aldor--register-op (srcpos owner op)
   "Record that SRCPOS defines operation OP of OWNER."
@@ -435,7 +460,9 @@ its bodies still have an instance name and an operation environment."
                     :exports nil
                     :defs nil
                     :defaults nil
-                    :extensions nil))
+                    :extensions nil
+                    :imports (tl-aldor--body-imports
+                              (tl-aldor--type-body (nth 2 def)))))
       (puthash target domain tl-aldor--domains)
       (puthash target t tl-aldor--extension-targets))
     (when domain
@@ -577,6 +604,60 @@ Handles a bare name, an application, and a coercion wrapper."
                       ((null params) nil)
                       (t (list params))))))))
 
+(defun tl-aldor--type-node-key (type &optional abn)
+  "Return a parameter-matching key for the type node TYPE.
+Most types reduce to their nominal head name.  An `Enumeration'
+type keeps the literal name that indexes it, so the overloads of a
+bracket constructor for `'l' and `'t' remain distinguishable."
+  (let ((head (if abn
+                  (tl-aldor--sefo-head-name abn type)
+                (tl-aldor--type-head-name type))))
+    (when (eq head '%)
+      (setq head (or (tl-aldor--self-domain-name '%) '%)))
+    (if (eq head 'Enumeration)
+        (let* ((declares (tl-aldor--sefo-declares type))
+               (decl (car declares))
+               (id (and (tl-abn-node-p decl 'Declare) (nth 1 decl)))
+               (literal (and (tl-abn-node-p id 'Id)
+                             (tl-abn-id-name id))))
+          (if literal (cons 'Enumeration literal) head))
+      head)))
+
+(defun tl-aldor--def-param-keys (def)
+  "Return the parameter-matching keys of definition DEF."
+  (let* ((decl (nth 1 def))
+         (type (and (tl-abn-node-p decl 'Declare) (nth 2 decl))))
+    (when (and (tl-abn-node-p type 'Apply)
+               (tl-abn-node-p (nth 1 type) 'Id)
+               (memq (tl-abn-id-name (nth 1 type)) '(-> +->)))
+      (let ((params (nth 2 type)))
+        (mapcar (lambda (p)
+                  (tl-aldor--type-node-key
+                   (if (tl-abn-node-p p 'Declare) (nth 2 p) p)))
+                (cond ((tl-abn-node-p params 'Comma) (cdr params))
+                      ((tl-abn-node-p params 'Nothing) nil)
+                      ((null params) nil)
+                      (t (list params))))))))
+
+(defun tl-aldor--def-result-head (def &optional inst)
+  "Return the nominal result type name of definition DEF.
+A `%' result names INST's own domain when INST is given."
+  (let* ((decl (nth 1 def))
+         (type (and (tl-abn-node-p decl 'Declare) (nth 2 decl))))
+    (when (and (tl-abn-node-p type 'Apply)
+               (tl-abn-node-p (nth 1 type) 'Id)
+               (memq (tl-abn-id-name (nth 1 type)) '(-> +->)))
+      (let ((head (tl-aldor--type-head-name (nth 3 type))))
+        (if (and head (eq head '%) inst)
+            (tl-aldor-instance-domain inst)
+          head)))))
+
+(defun tl-aldor--result-match-p (inst def result-name)
+  "Return non-nil when INST's DEF result matches the expected RESULT-NAME."
+  (and result-name
+       (let ((head (tl-aldor--def-result-head def inst)))
+         (and head (tl-aldor--key-name-eq head result-name)))))
+
 (defun tl-aldor--instance-accepts-arity-p (inst op arity)
   "Return non-nil when INST's OP can take ARITY arguments.
 A prelude operator the domain does not really define at this arity --
@@ -593,14 +674,59 @@ to the local definition, so a mismatched method must not capture it."
              (counts (delq nil (mapcar #'tl-aldor--def-param-count defs))))
         (or (null counts) (memql arity counts)))))
 
-(defun tl-aldor--instance-op (inst op &optional src arity param-name)
+(defun tl-aldor--key-name-eq (a b)
+  "Return non-nil when type names A and B denote the same name."
+  (let ((a (if (consp a) (car a) a))
+        (b (if (consp b) (car b) b)))
+    (and a b (eq a b))))
+
+(defun tl-aldor--def-arg-score (inst def arg-types)
+  "Score how well DEF of INST matches the actual ARG-TYPES.
+A parameter declared `%' names the instance's own domain, so it only
+matches an argument of that domain.  A type parameter is a wildcard.
+Nil means the definition cannot apply; a higher score is more exact."
+  (let* ((heads (tl-aldor--def-param-keys def))
+         (domain-name (tl-aldor-instance-domain inst))
+         (params (let ((domain (and tl-aldor--domains
+                                    (gethash domain-name tl-aldor--domains))))
+                   (mapcar #'car (and domain (tl-aldor-domain-params domain)))))
+         (score 0)
+         (ok t))
+    (when (and arg-types (= (length heads) (length arg-types)))
+      (cl-loop for head in heads
+               for actual in arg-types
+               do (let ((actual (if (tl-aldor--key-name-eq actual '%)
+                                    domain-name
+                                  actual)))
+                    (cond
+                     ((null actual) nil)
+                     ((eq head '%)
+                      (if (tl-aldor--key-name-eq actual domain-name)
+                          (setq score (+ score 3))
+                        (setq ok nil)))
+                     ((and (symbolp head) (memq head params))
+                      (setq score (1+ score)))
+                     ((tl-aldor--key-name-eq head actual)
+                      ;; When both sides carry an enumeration literal,
+                      ;; it must agree; a mismatch rejects the overload.
+                      (if (and (consp head) (consp actual))
+                          (if (eq (cdr head) (cdr actual))
+                              (setq score (+ score 4))
+                            (setq ok nil))
+                        (setq score (+ score 3))))
+                     (t (setq ok nil))))))
+    (and ok score)))
+
+(defun tl-aldor--instance-op (inst op &optional src arity param-name arg-types
+                                           result-name)
   "Return the emitted symbol for OP in INST.
 A domain may define one name at several arities (unary and binary
-minus, say).  ARITY, the number of arguments at a call site, and
-PARAM-NAME, the nominal type of the first argument, select the
-matching overload; SRC, a definition source position, is a last hint.
-With none, the last definition wins, which is what a call site whose
-syme was erased can see."
+minus, say).  ARITY, the number of arguments at a call site,
+PARAM-NAME, the nominal type of the first argument, and ARG-TYPES, the
+nominal types of every argument, select the matching overload; SRC, a
+definition source position, is a last hint.  With none, the last
+definition wins, which is what a call site whose syme was erased can
+see."
   (let* ((domain (and tl-aldor--domains
                       (gethash (tl-aldor-instance-domain inst)
                                tl-aldor--domains)))
@@ -618,18 +744,43 @@ syme was erased can see."
                         for heads = (tl-aldor--def-param-heads (nth i defs))
                         when (equal (car heads) param-name)
                         collect i)))
+         (score-matches
+          (and multi arg-types
+               (cl-loop for i in (or arity-matches
+                                     (number-sequence 0 (1- (length defs))))
+                        for def = (nth i defs)
+                        for base = (tl-aldor--def-arg-score inst def arg-types)
+                        for score = (and base
+                                         (+ (* base 2)
+                                            (if (tl-aldor--result-match-p
+                                                 inst def result-name)
+                                                1 0)))
+                        when score collect (cons i score))))
+         (best-score (and score-matches
+                          (cl-loop for cell in score-matches
+                                   maximize (cdr cell))))
          (by-src (and multi src
                       (cl-position-if
                        (lambda (def)
                          (equal (tl-aldor--define-srcpos def) src))
                        defs)))
-         (idx (cond ((and type-matches (= (length type-matches) 1))
+         (best-matches
+          (and score-matches best-score
+               (cl-remove-if-not (lambda (cell) (= (cdr cell) best-score))
+                                 score-matches)))
+         (idx (cond ((and best-matches (= (length best-matches) 1))
+                     (caar best-matches))
+                    ((and type-matches (= (length type-matches) 1))
                      (car type-matches))
+                    ;; A known definition source position beats a tie
+                    ;; between equally scored overloads whose argument
+                    ;; types fail to distinguish them (or are unknown).
+                    (by-src by-src)
                     ((and arity-matches (= (length arity-matches) 1))
                      (car arity-matches))
+                    (best-matches (caar best-matches))
                     (type-matches (car (last type-matches)))
                     (arity-matches (car (last arity-matches)))
-                    (by-src by-src)
                     (multi (1- (length defs)))))
          (key (if multi (cons op idx) op)))
     (or (gethash key (tl-aldor-instance-ops inst))
@@ -708,6 +859,19 @@ same index a call site chooses with `tl-aldor--instance-op'."
                     (push (cons constraint target) env))))
     env))
 
+(defun tl-aldor--self-domain-name (name)
+  "Return the domain NAME denotes inside a compiling domain body.
+The self type `%' names the current instance's domain, so an array
+or field test sees the domain's own name the way the reference
+lowerer does."
+  (if (eq name '%)
+      (let ((inst (or (cdr (assq '% tl-aldor--instance-env))
+                      (cdr (assq '% tl-aldor--import-env)))))
+        (if (tl-aldor-instance-p inst)
+            (tl-aldor-instance-domain inst)
+          name))
+    name))
+
 (defun tl-aldor--import-bindings (abn node)
   "Return the environment bindings introduced by Import NODE.
 ABN holds the resolved tables."
@@ -743,25 +907,32 @@ ABN holds the resolved tables."
         env))
      (t (list (cons name name))))))
 
-(defun tl-aldor--resolve-owner (owner op &optional src arity param-name)
+(defun tl-aldor--owner-instance (owner)
+  "Return the instance OWNER denotes in the current context, or nil."
+  (or (cdr (assq owner tl-aldor--instance-env))
+      (cdr (assq owner tl-aldor--import-env))
+      ;; An operation of a domain defined in this file may be called
+      ;; without importing it, through the static type of an operand.
+      ;; A parameterless domain has exactly one instance, which the
+      ;; program lowers.
+      (let ((domain (and owner tl-aldor--domains
+                         (gethash owner tl-aldor--domains))))
+        (and domain
+             (not (tl-aldor-domain-category-p domain))
+             (null (tl-aldor-domain-params domain))
+             (tl-aldor--instance-for domain nil)))))
+
+(defun tl-aldor--resolve-owner (owner op &optional src arity param-name arg-types
+                                      result-name)
   "Return the emitted name of OP owned by OWNER in the current context.
-SRC, ARITY, and PARAM-NAME select one overload of OP when OWNER
-defines several."
-  (let ((inst (or (cdr (assq owner tl-aldor--instance-env))
-                  (cdr (assq owner tl-aldor--import-env))
-                  ;; An operation of a domain defined in this file may
-                  ;; be called without importing it, through the static
-                  ;; type of an operand.  A parameterless domain has
-                  ;; exactly one instance, which the program lowers.
-                  (let ((domain (and owner tl-aldor--domains
-                                     (gethash owner tl-aldor--domains))))
-                    (and domain
-                         (not (tl-aldor-domain-category-p domain))
-                         (null (tl-aldor-domain-params domain))
-                         (tl-aldor--instance-for domain nil))))))
+SRC, ARITY, PARAM-NAME and ARG-TYPES select one overload of OP when
+OWNER defines several."
+  (let ((inst (tl-aldor--owner-instance owner)))
     (cond ((tl-aldor-instance-p inst)
-           (and (tl-aldor--instance-accepts-arity-p inst op arity)
-                (tl-aldor--instance-op inst op src arity param-name)))
+           (and (tl-aldor--instance-has-op-p inst op)
+                (tl-aldor--instance-accepts-arity-p inst op arity)
+                (tl-aldor--instance-op inst op src arity param-name
+                                       arg-types result-name)))
           ((and (symbolp inst) (not (eq inst owner)))
            op)
           (t nil))))
@@ -773,36 +944,180 @@ defines several."
                               tl-aldor--domains))))
     (and domain (assq op (tl-aldor--domain-operations domain)))))
 
-(defun tl-aldor--name-target (name &optional arity param-name)
-  "Resolve operation NAME through the innermost visible instance.
-The instance environment comes first, then the imports; the first
-instance whose domain provides NAME wins.  ARITY and PARAM-NAME choose
-an overload."
-  (when name
-    (cl-loop for binding in (append tl-aldor--instance-env
-                                    tl-aldor--import-env)
-             for inst = (cdr binding)
-             when (and (tl-aldor-instance-p inst)
-                       (tl-aldor--instance-has-op-p inst name)
-                       (tl-aldor--instance-accepts-arity-p inst name arity))
-             return (tl-aldor--instance-op inst name nil arity param-name))))
+(defun tl-aldor--instance-op-score (inst op arity arg-types &optional result-name)
+  "Return the best parameter match score for OP of INST, or nil.
+Nil means the instance has no definition of OP at ARITY; a definition
+whose parameters contradict ARG-TYPES contributes no score.  A
+definition whose result matches RESULT-NAME breaks parameter-score
+ties, so an expected type selects between overloaded domains."
+  (let* ((domain (and (tl-aldor-instance-p inst)
+                      (gethash (tl-aldor-instance-domain inst)
+                               tl-aldor--domains)))
+         (defs (and domain (tl-aldor--domain-op-defs domain op))))
+    (when (and defs (tl-aldor--instance-accepts-arity-p inst op arity))
+      (let ((best nil))
+        (dolist (def defs)
+          (when (or (null arity)
+                    (eql (tl-aldor--def-param-count def) arity))
+            (let ((base (if arg-types
+                            (tl-aldor--def-arg-score inst def arg-types)
+                          0)))
+              (when base
+                (let ((score (+ (* base 2)
+                                (if (tl-aldor--result-match-p
+                                     inst def result-name)
+                                    1 0))))
+                  (when (or (null best) (> score best))
+                    (setq best score)))))))
+        best))))
 
-(defun tl-aldor--op-target (id &optional arity param-name)
+(defun tl-aldor--name-instance (name &optional arity arg-types result-name)
+  "Return the visible instance whose OP best matches NAME.
+ARITY and ARG-TYPES choose between instances that all provide NAME.
+RESULT-NAME, when given, names the static result type of the call: a
+conversion such as `char' may be provided by the domain it returns,
+even when that domain is not imported at the call site."
+  (when name
+    (let ((best nil) (best-score nil))
+      (dolist (binding (append tl-aldor--instance-env
+                               tl-aldor--import-env))
+        (let ((inst (cdr binding)))
+          (when (and (tl-aldor-instance-p inst)
+                     (tl-aldor--instance-has-op-p inst name)
+                     (tl-aldor--instance-accepts-arity-p inst name arity))
+            (let ((score (tl-aldor--instance-op-score
+                          inst name arity arg-types result-name)))
+              (when (or (null best)
+                        (and score
+                             (or (null best-score)
+                                 (> score best-score))))
+                (setq best inst best-score score))))))
+      (or best
+          (let ((domain (and result-name
+                             tl-aldor--domains
+                             (gethash result-name tl-aldor--domains))))
+            (when (and domain
+                       (not (tl-aldor-domain-category-p domain))
+                       ;; A parameterized domain needs its argument
+                       ;; list; a bare result type does not supply it.
+                       (null (tl-aldor-domain-params domain)))
+              (let ((inst (tl-aldor--instance-for domain nil)))
+                (when (and (tl-aldor-instance-p inst)
+                           (tl-aldor--instance-has-op-p inst name)
+                           (tl-aldor--instance-accepts-arity-p
+                            inst name arity))
+                  inst))))
+          ;; A domain the file defines but does not import can still be
+          ;; the only provider of a name, as `char' in `coerce to
+          ;; Character'.  A name several domains provide (`=') is left
+          ;; to the ordinary prelude/imported resolution.
+          (let ((candidates nil))
+            (when tl-aldor--domains
+              (maphash
+               (lambda (_domain inst)
+                 (when (tl-aldor-instance-p inst)
+                   (let ((domain (gethash (tl-aldor-instance-domain inst)
+                                          tl-aldor--domains)))
+                     (when (and domain
+                                (not (tl-aldor-domain-category-p domain))
+                                (null (tl-aldor-domain-params domain))
+                                (tl-aldor--instance-has-op-p inst name)
+                                (tl-aldor--instance-accepts-arity-p
+                                 inst name arity))
+                       (push inst candidates)))))
+               tl-aldor--instances))
+            (when (= (length candidates) 1)
+              (car candidates)))))))
+
+(defun tl-aldor--name-target (name &optional arity param-name arg-types
+                                   result-name)
+  "Resolve operation NAME through the innermost visible instance.
+The instance environment comes first, then the imports.  ARITY,
+PARAM-NAME and ARG-TYPES choose an overload; when ARG-TYPES is given,
+the instance whose parameters best match the actual argument types
+wins, so an operand of another domain selects that domain's method.
+RESULT-NAME, the static result type, selects the domain a conversion
+returns when no visible instance provides NAME."
+  (let ((inst (tl-aldor--name-instance name arity arg-types result-name)))
+    (and inst
+         (tl-aldor--instance-op inst name nil arity param-name arg-types
+                                result-name))))
+
+(defun tl-aldor--op-target (id &optional arity param-name arg-types
+                               result-name)
   "Return the emitted operation name for Id ID, or nil.
-ARITY and PARAM-NAME, when known, choose among overloads of one
-operation name.  The name is resolved through the definition source
-position carried by ID's syme and the current instance and import
-environments.  An id whose syme the compiler erased (a call made
-visible by `import from') falls back to the innermost imported
-instance that provides its name."
+ARITY, PARAM-NAME and ARG-TYPES, when known, choose among overloads of
+one operation name.  The name is resolved through the definition
+source position carried by ID's syme and the current instance and
+import environments.  An id whose syme the compiler erased (a call
+made visible by `import from') falls back to the innermost imported
+instance that provides its name.  With argument types, a candidate
+whose parameters match them better than the syme's definition wins,
+so a binary operator whose operand belongs to another domain selects
+that domain's method.  RESULT-NAME, the static result type, lets a
+conversion such as `char' find the domain it returns."
   (when (and tl-aldor--domains (tl-abn-node-p id 'Id))
     (let* ((src (tl-aldor--id-srcpos id))
-           (owner (and src (gethash src tl-aldor--def-owner)))
+           (syme (tl-abn-id-syme id))
+           (owner (or (and src (gethash src tl-aldor--def-owner))
+                      (let ((domain (and syme (cdr (assq 'domain syme)))))
+                        (and domain
+                             (cons domain (tl-abn-id-name id))))
+                      ;; A reference ABN names an imported operation's
+                      ;; exporting domain through the syme's exporter
+                      ;; sefo (`exporter ref . N'); the built-in scope
+                      ;; pass already writes the same domain directly.
+                      (let* ((sefo (and syme tl-aldor--current-abn
+                                        (tl-aldor--syme-owner-sefo
+                                         tl-aldor--current-abn syme)))
+                             (domain (and sefo
+                                          (tl-aldor--sefo-head-name
+                                           tl-aldor--current-abn sefo))))
+                        (and domain
+                             (cons domain (tl-abn-id-name id))))))
            (resolved (and owner
                           (tl-aldor--resolve-owner (car owner) (cdr owner)
-                                                   src arity param-name))))
-      (or resolved
-          (tl-aldor--name-target (tl-abn-id-name id) arity param-name)))))
+                                                   src arity param-name
+                                                   arg-types result-name)))
+           (fallback (tl-aldor--name-target (tl-abn-id-name id)
+                                            arity param-name arg-types
+                                            result-name))
+           (resolved-score
+            (and arg-types owner resolved
+                 (let ((inst (tl-aldor--owner-instance (car owner))))
+                   (and (tl-aldor-instance-p inst)
+                        (tl-aldor--instance-op-score
+                         inst (cdr owner) arity arg-types result-name)))))
+           (fallback-score
+            (and arg-types fallback
+                 (let ((best -1))
+                   (dolist (binding (append tl-aldor--instance-env
+                                            tl-aldor--import-env))
+                     (let* ((inst (cdr binding))
+                            (score (and (tl-aldor-instance-p inst)
+                                        (eq (tl-aldor--instance-op
+                                             inst (tl-abn-id-name id)
+                                             nil arity param-name arg-types
+                                             result-name)
+                                            fallback)
+                                        (tl-aldor--instance-op-score
+                                         inst (tl-abn-id-name id)
+                                         arity arg-types result-name))))
+                       (when (and score (> score best)) (setq best score))))
+                   (and (>= best 0) best)))))
+      ;; A definition whose source position names the call site need not
+      ;; match the actual argument types: inside an extension the call's
+      ;; operator name shares the source position of the extension method
+      ;; that defines it.  When the resolved owner's parameters contradict
+      ;; the arguments, the overloaded fallback selected by ARG-TYPES wins.
+      (cond
+       ((and fallback fallback-score
+             (or (null resolved-score)
+                 (> fallback-score resolved-score)))
+        fallback)
+       ((and arg-types (null resolved-score))
+        nil)
+       (t (or resolved fallback))))))
 
 (defun tl-aldor--qualified-target (abn head &optional arity)
   "Return the emitted operation name for a qualified HEAD, or nil.
@@ -854,7 +1169,9 @@ defines."
 (defun tl-aldor--domain-op-defs (domain op)
   "Return DOMAIN's definitions of OP, overloads kept in source order.
 An extension of OP replaces the body's own definitions, matching the
-single-entry view `tl-aldor--domain-operations' presents."
+single-entry view `tl-aldor--domain-operations' presents.  A domain
+that inherits OP's only definition from a category default reports
+that default, so specialization and overloading see it."
   (let (ext own)
     (dolist (entry (tl-aldor-domain-extensions domain))
       (when (eq (car entry) op)
@@ -864,7 +1181,9 @@ single-entry view `tl-aldor--domain-operations' presents."
       (dolist (entry (tl-aldor-domain-defs domain))
         (when (eq (car entry) op)
           (push (cdr entry) own)))
-      (nreverse own))))
+      (or (nreverse own)
+          (let ((default (assq op (tl-aldor--effective-defaults domain))))
+            (and default (list (cdr default))))))))
 
 (defun tl-aldor--domain-lowering-defs (domain)
   "Return (OP . DEFINE) for every definition of DOMAIN to lower.
@@ -1010,7 +1329,11 @@ ABN is the tree the domain came from.  VARS are (NAME . INIT) pairs
 for the variables shared by the methods, each emitted as a cell after
 the operations."
   (let* ((tl-aldor--instance-env (tl-aldor--instance-env-for domain inst))
+         (body-imports (cl-mapcan
+                        (lambda (import) (tl-aldor--import-bindings abn import))
+                        (tl-aldor-domain-imports domain)))
          (tl-aldor--import-env (append tl-aldor--instance-env
+                                       body-imports
                                        tl-aldor--import-env))
          (tl-aldor--domain-vars
           (mapcar (lambda (var)
@@ -1395,6 +1718,7 @@ are linked without the FriCAS algebra search path."
         (tl-aldor--instance-env nil)
         (tl-aldor--import-env nil)
         (tl-aldor--name-override nil)
+        (tl-aldor--current-abn abn)
         (tl-aldor--positions (make-hash-table :test #'eq)))
     (tl-aldor--scan-defines abn (tl-abn-tree abn))
     (tl-aldor--scan-domains abn (tl-abn-tree abn))
@@ -1550,15 +1874,12 @@ lowers as an expression statement."
                      (cond
                       ;; `local cons ... == ...' wraps its define.
                       ((tl-abn-node-p inner 'Define)
-                       (setq acc (append (tl-aldor--lower-define
-                                          abn inner)
-                                         acc)))
+                       (setq acc (tl-aldor--lower-top abn inner acc)))
                       ((tl-abn-node-p inner 'Sequence)
                        (dolist (sub (cdr inner))
                          (when (tl-abn-node-p sub 'Define)
-                           (setq acc (append (tl-aldor--lower-define
-                                              abn sub)
-                                             acc)))))
+                           (setq acc (tl-aldor--lower-top
+                                      abn sub acc)))))
                       ((and (tl-abn-node-p inner 'Assign)
                             (tl-abn-node-p (nth 1 inner) 'Declare))
                        (let* ((decl (nth 1 inner))
@@ -1726,11 +2047,12 @@ local for the rest of a sequence."
                           (tl-aldor--recv-var-name recv)))
                (ty (tl-aldor--resolve-type-alias
                     abn (tl-aldor--expr-type-sefo abn recv)))
-               (ty-name (and ty (tl-aldor--sefo-head-name abn ty)))
+               (ty-name (tl-aldor--self-domain-name
+                         (and ty (tl-aldor--sefo-head-name abn ty))))
                (hit (and rname (assq rname env)))
                (field-p (memq ty-name '(Record Union)))
                (array-p (memq ty-name
-                              '(PrimitiveArray Array Vector String)))
+                              '(PrimitiveArray PackedPrimitiveArray ArrayType Array Vector String)))
                (set-op (and (not field-p) (not array-p)
                             (tl-aldor--element-op-target
                              abn recv 'set! 3))))
@@ -1862,6 +2184,7 @@ count."
     (cl-labels ((walk (x)
                   (when (and (consp x) (not found))
                     (cond
+                     ((eq (car x) 'Id) nil)
                      ((memq (car x) '(Add With)) (setq found t))
                      ((and (eq (car x) 'Apply)
                            (tl-abn-node-p (nth 1 x) 'Id)
@@ -2191,8 +2514,13 @@ to their lowered substitution forms (parameters map to themselves)."
     ('Lambda (tl-aldor--lower-lambda abn expr env))
     ('Label (tl-aldor--lower-expr abn (nth 2 expr) env))
     ;; `x$T', `x::T', `x@T', `x pretend T': representation-preserving
-    ;; selection and coercion evaluate the value itself.
-    ((or 'Qualify 'CoerceTo 'RestrictTo 'PretendTo)
+    ;; selection and coercion evaluate the value itself.  A qualifier
+    ;; naming a domain may still select that domain's operation
+    ;; (`eof$Character'), which is not a value but an exported name.
+    ('Qualify
+     (or (tl-aldor--qualified-target abn expr)
+         (tl-aldor--lower-expr abn (nth 1 expr) env)))
+    ((or 'CoerceTo 'RestrictTo 'PretendTo)
      (tl-aldor--lower-expr abn (nth 1 expr) env))
     ('Assign (tl-aldor--lower-expr-assign abn expr env))
     ('Sequence (tl-aldor--lower-sequence abn expr env))
@@ -2301,6 +2629,11 @@ local definition is used instead."
             ;; A domain-level variable lives in a shared cell.
             ((cdr (assq name tl-aldor--domain-vars))
              (list 'Field (cdr (assq name tl-aldor--domain-vars)) 0))
+            ;; Numeric literals are identifiers in Aldor and always
+            ;; lower to integers, even when a domain exports a value
+            ;; of the same spelling (`0', `1').
+            ((string-match-p "\\`[0-9]+\\'" (symbol-name name))
+             (string-to-number (symbol-name name)))
             ;; A domain or category operation resolved through its
             ;; definition source position and the current imports.
             ((tl-aldor--op-target id arity))
@@ -2498,7 +2831,7 @@ mutable vector, so an Array-typed literal is converted once built."
     (let ((params (nth 2 sefo)))
       (when (tl-abn-node-p params 'Comma)
         (setq params (cdr params)))
-      (when (tl-abn-node-p params 'Declare)
+      (when (memq (car-safe params) '(Declare Id))
         (setq params (list params)))
       (mapcar (lambda (d) (tl-aldor--sefo-id-name abn (nth 1 d)))
               (cl-remove-if-not (lambda (d) (tl-abn-node-p d 'Declare))
@@ -2510,10 +2843,17 @@ mutable vector, so an Array-typed literal is converted once built."
     (let ((params (nth 2 sefo)))
       (when (tl-abn-node-p params 'Comma)
         (setq params (cdr params)))
-      (when (tl-abn-node-p params 'Declare)
+      (when (memq (car-safe params) '(Declare Id))
         (setq params (list params)))
-      (mapcar (lambda (d) (nth 2 d))
-              (cl-remove-if-not (lambda (d) (tl-abn-node-p d 'Declare))
+      (mapcar (lambda (d)
+                (cond ((tl-abn-node-p d 'Declare) (nth 2 d))
+                      ;; Monomorphized reference arrow types drop the
+                      ;; parameter declarations and keep bare type Ids.
+                      ((tl-abn-node-p d 'Id) d)
+                      (t d)))
+              (cl-remove-if-not (lambda (d)
+                                  (or (tl-abn-node-p d 'Declare)
+                                      (tl-abn-node-p d 'Id)))
                                 params)))))
 
 (defun tl-aldor--arrow-branch-index (abn syme declares)
@@ -2538,17 +2878,25 @@ payload expression itself (a literal, say) carries no type."
 (defun tl-aldor--resolve-type-alias (abn ty)
   "Follow Id type aliases in TY until a structural type is reached."
   (let ((n 0))
-    (while (and (< n 8) (tl-abn-node-p ty 'Id))
-      (let* ((syme (tl-abn-id-syme ty))
-             (next (and syme (tl-abn-syme-type abn syme))))
-        (if (and next
-                 (not (equal next ty))
-                 ;; An inline domain body (`D: with {...} == add {...}')
-                 ;; describes D itself, not an alias for another type.
-                 (not (memq (tl-aldor--type-kind next) '(With Add))))
-            (setq ty next
-                  n (1+ n))
-          (setq n 8))))
+    (while (< n 8)
+      (setq ty (tl-aldor--unwrap-type ty))
+      (if (tl-abn-node-p ty 'Id)
+          (let* ((syme (tl-aldor--raw-id-syme abn ty))
+                 (next (and syme (tl-abn-syme-type abn syme)))
+                 (next-kind (and next
+                                 (memq (tl-aldor--type-kind next)
+                                       '(With Add)))))
+            (if (and (tl-abn-node-p next)
+                     (not (equal next ty))
+                     ;; An inline domain body (`D: with {...} == add {...}')
+                     ;; describes D itself, not an alias for another type,
+                     ;; and a domain's `-- Domain --' marker is not a type
+                     ;; expression to follow.
+                     (not next-kind))
+                (setq ty next
+                      n (1+ n))
+              (setq n 8)))
+        (setq n 8)))
     ty))
 
 (defun tl-aldor--recv-var-name (recv)
@@ -2573,13 +2921,14 @@ type; coercions pass through to the target; other nodes qualify
 only when they carry a resolved identifier.  The built-in scope pass
 also splices a `type' annotation onto non-Id expressions, which the
 reference reader carries in a syme instead."
-  (or (tl-aldor-scope--node-type node)
+  (or (and (not (tl-abn-node-p node 'Assign))
+           (tl-aldor-scope--node-type node))
       (cond
        ((tl-abn-node-p node 'Id)
         (let ((syme (tl-abn-id-syme node)))
           (and syme (tl-abn-syme-type abn syme))))
        ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
-        (tl-aldor--expr-type-sefo abn (nth 2 node)))
+        (nth 2 node))
        ((tl-abn-node-p node 'Apply)
         (let* ((head (cadr node))
                (syme (and (tl-abn-node-p head 'Id) (tl-abn-id-syme head)))
@@ -2589,21 +2938,28 @@ reference reader carries in a syme instead."
                                           tl-aldor--local-fn-results))))
                (owner (tl-aldor--expr-type-sefo abn head)))
           (cond
-           (local-res local-res)
            ((and ty (eq (tl-aldor--sefo-head-name abn ty) '->))
             (nth 3 ty))
+           (local-res local-res)
            ;; A computed function value of arrow type: take its result.
            ((and owner (eq (tl-aldor--sefo-head-name abn owner) '->))
             (nth 3 owner))
            ;; Array indexing `a(i)' takes the element type of the array.
            ((and owner
-                 (tl-abn-node-p owner 'Apply)
-                 (memq (tl-aldor--sefo-head-name abn owner)
-                       '(PrimitiveArray Array Vector String)))
-            (nth 2 owner))
+                 (let ((resolved (tl-aldor--resolve-type-alias abn owner)))
+                   (and (tl-abn-node-p resolved 'Apply)
+                        (memq (tl-aldor--sefo-head-name abn resolved)
+                              '(PrimitiveArray PackedPrimitiveArray ArrayType
+                                Array Vector String))
+                        (nth 2 resolved))))
+            (let ((resolved (tl-aldor--resolve-type-alias abn owner)))
+              (nth 2 resolved)))
            ((and (= (length node) 3)
                  (tl-abn-node-p (nth 2 node) 'Id))
-            (let* ((declares (and owner (tl-aldor--sefo-declares owner)))
+            (let* ((resolved (and owner
+                                  (tl-aldor--resolve-type-alias abn owner)))
+                   (declares (and resolved
+                                  (tl-aldor--sefo-declares resolved)))
                    (idx (and declares
                              (tl-aldor--decl-index
                               abn declares
@@ -2714,7 +3070,6 @@ bare operation name, which the verifier accepts as external."
       ;; The operation comes from an inherited category whose body the
       ;; archive holds; only its plain name is visible here.
       op)
-     (inst nil)
      ((tl-aldor--type-key
        abn (tl-aldor--resolve-type-alias
             abn (tl-aldor--expr-type-sefo abn recv)))
@@ -2832,6 +3187,11 @@ a literal nil."
            (head-ty (tl-aldor--expr-type-sefo abn head))
            (head-ty-name (and head-ty
                               (tl-aldor--sefo-head-name abn head-ty)))
+           (head-resolved-ty (tl-aldor--resolve-type-alias abn head-ty))
+           (head-resolved-name
+            (tl-aldor--self-domain-name
+             (and head-resolved-ty
+                  (tl-aldor--sefo-head-name abn head-resolved-ty))))
            (head-param-name
             (and head-ty
                  (let ((pt (car (tl-aldor--fun-param-types abn head-ty))))
@@ -2842,11 +3202,21 @@ a literal nil."
                  (not (eq head-ty-name '->))
                  (tl-aldor--domain-value-call-target head-ty-name
                                                      head-name)))
+           (arg-types
+            (mapcar (lambda (arg)
+                      (let ((ty (tl-aldor--expr-type-sefo abn arg)))
+                        (and ty (tl-aldor--type-node-key ty abn))))
+                    args))
+           (result-name
+            (let ((ty (tl-aldor--expr-type-sefo abn node)))
+              (and ty (tl-aldor--sefo-head-name abn ty))))
            (target (cond ((and head-id-p
                                (or (null head-ty)
                                    (eq head-ty-name '->))
                                (tl-aldor--op-target head (length args)
-                                                    head-param-name)))
+                                                    head-param-name
+                                                    arg-types
+                                                    result-name)))
                          ((tl-abn-node-p head 'Qualify)
                           (tl-aldor--qualified-target
                            abn head (length args)))))
@@ -2875,6 +3245,16 @@ a literal nil."
                                       'Generator))
                              (tl-aldor--lower-expr-gen abn arg env)
                            (tl-aldor--lower-expr abn arg env)))))
+         ;; `op(args)$v' with V a value (a `with' parameter) is a
+         ;; dynamic method of V's runtime type, not a statically known
+         ;; domain operation, so it keeps its bare name.
+         ((and (tl-abn-node-p head 'Qualify)
+               (tl-abn-node-p (nth 2 head) 'Id)
+               (assq (tl-abn-id-name (nth 2 head)) env)
+               (tl-abn-node-p (nth 1 head) 'Id))
+          (cons (tl-aldor--op-name (tl-abn-id-name (nth 1 head)))
+                (mapcar (lambda (arg) (tl-aldor--lower-expr abn arg env))
+                        args)))
          ;; `<<$String tr' reads the rest of the line as a String.
          ((and (tl-abn-node-p head 'Qualify)
                (= (length args) 1)
@@ -2901,7 +3281,19 @@ a literal nil."
                  (opnd-sefo (and operand (tl-aldor--expr-type-sefo abn operand)))
                  (opnd-head (and opnd-sefo
                                  (tl-aldor--sefo-head-name abn opnd-sefo)))
-                 (opnd-ty (and opnd-sefo (tl-aldor--sefo-to-type abn opnd-sefo)))
+                 (opnd-ty (or (and opnd-sefo
+                                  (tl-aldor--sefo-to-type abn opnd-sefo))
+                              ;; Literals have no annotated sefo, but their
+                              ;; default domain decides between a program's
+                              ;; overload and the prelude output operation.
+                              (cond ((tl-abn-node-p operand 'LitString)
+                                     (tl-tcon 'String nil))
+                                    ((tl-abn-node-p operand 'LitInteger)
+                                     (tl-tcon 'Integer nil))
+                                    ((tl-abn-node-p operand 'LitFloat)
+                                     (tl-tcon 'Float nil))
+                                    ((tl-abn-node-p operand 'LitChar)
+                                     (tl-tcon 'Character nil)))))
                  ;; A Character operand (notably `newline') prints as a
                  ;; character, whether or not its syme is resolved.
                  (char-p (and (eq head-name '<<)
@@ -3044,10 +3436,11 @@ a literal nil."
         ;; the head expression's type; Array indexes are shifted to
         ;; the zero-based Lisp vector.
         ((and (= (length args) 1)
-              (memq head-ty-name '(PrimitiveArray Array Vector String)))
+              (memq head-resolved-name
+                    '(PrimitiveArray PackedPrimitiveArray ArrayType Array Vector String)))
          `(ArrayRef ,(tl-aldor--lower-expr abn head env)
                     ,(tl-aldor--array-index-ir
-                      head-ty-name
+                      head-resolved-name
                       (tl-aldor--lower-expr abn (car args) env))))
         ;; Applying a function to a tuple expands it into the
         ;; function's argument list: `f (a, b, c)'.
@@ -3723,8 +4116,9 @@ A single-statement body is wrapped in a Sequence first."
     (tl-aldor--lower-sequence abn (list 'Sequence body) frame locals)))
 
 (defun tl-aldor--filter-wrap (abn filter body-ir frame)
-  "Wrap BODY-IR in a filter test when FILTER (a raw Test) is present."
-  (if (null filter)
+  "Wrap BODY-IR in a filter test when FILTER (a raw Test) is present.
+An absent filter is parsed as `Nothing', which contributes no test."
+  (if (or (null filter) (tl-abn-node-p filter 'Nothing))
       body-ir
     (let ((condition (if (tl-abn-node-p filter 'Test)
                          (nth 1 filter)
@@ -4184,13 +4578,14 @@ rejected."
                                        (tl-aldor--recv-var-name recv)))
                             (ty (tl-aldor--resolve-type-alias
                                  abn (tl-aldor--expr-type-sefo abn recv)))
-                            (ty-name (and ty
-                                          (tl-aldor--sefo-head-name
-                                           abn ty)))
+                            (ty-name (tl-aldor--self-domain-name
+                                      (and ty
+                                           (tl-aldor--sefo-head-name
+                                            abn ty))))
                             (hit (and rname (assq rname frame)))
                             (field-p (memq ty-name '(Record Union)))
                             (array-p (memq ty-name
-                                           '(PrimitiveArray Array Vector String)))
+                                           '(PrimitiveArray PackedPrimitiveArray ArrayType Array Vector String)))
                             (set-op (and (not field-p) (not array-p)
                                          (tl-aldor--element-op-target
                                           abn recv 'set! 3))))

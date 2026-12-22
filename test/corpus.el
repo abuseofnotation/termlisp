@@ -14,9 +14,17 @@
 ;; expansion, scope annotation, lowering and emission.  A refused file
 ;; is recorded by stage and position and the run continues; every file
 ;; that emits is then byte-compiled.  `make corpus' invokes
-;; `tl-corpus-run' in batch.  A parse difference is a failure; a
-;; lowering refusal is a reported limitation -- archives resolve the
-;; remaining names -- so refusals do not make the target fail.
+;; `tl-corpus-run' in batch.
+;;
+;; B.5 also lowers the reference `aldor -Fabn' ABN of every file and
+;; compares those forms with the built-in lowering.  Fresh generator
+;; temporaries are renamed before the comparison, since their numeric
+;; suffixes are allocation order, not meaning.  A file whose reference
+;; lowering fails is reported separately and does not stop the run.
+;; A parse difference is a failure; lowering refusals and lowering
+;; differences are reported limitations -- archives and the reference
+;; reader resolve the remaining cases -- so they do not make the target
+;; fail.
 
 ;;; Code:
 
@@ -217,6 +225,147 @@ place so the accepted `.elc' files can be inspected."
                    (plist-get result :file)
                    (plist-get result :output)))))
 
+;;; B.5: lowering differential
+
+(defconst tl-corpus--fresh-name-regexp
+  "\\`\\(%raised\\|%select\\|%walk\\|%gen\\|%ge\\|%gl\\|%st\\|%sgn\\|%str\\|%gi\\|%hi\\|%try\\|%pc\\)\\([0-9]+\\)\\'"
+  "Names whose numeric suffix is a fresh-variable allocation order.
+They are normalised before comparing two lowerings, because the two
+front ends may number the same temporaries differently.")
+
+(defun tl-corpus-normalize-fresh (form)
+  "Return FORM with fresh generator temporaries renamed consistently.
+Each distinct source name gets the next number in walk order, so two
+lowerings that differ only in their fresh-variable counter compare
+equal.  Top-level forms reset the numbering, so an unrelated form's
+fresh names cannot shift the numbers seen by later forms."
+  (let ((map (make-hash-table :test #'eq))
+        (n 0))
+    (cl-labels ((walk (x)
+                  (cond
+                   ((symbolp x)
+                    (let ((name (symbol-name x)))
+                      (if (string-match tl-corpus--fresh-name-regexp name)
+                          (or (gethash x map)
+                              (puthash x
+                                       (intern (format "%s$%d"
+                                                       (match-string 1 name)
+                                                       (cl-incf n)))
+                                       map))
+                        x)))
+                   ((consp x) (cons (walk (car x)) (walk (cdr x))))
+                   (t x)))
+                (reset ()
+                  (setq map (make-hash-table :test #'eq)
+                        n 0)))
+      (if (and (consp form) (cl-every #'consp form))
+          (mapcar (lambda (top)
+                    (reset)
+                    (walk top))
+                  form)
+        (walk form)))))
+
+(defun tl-corpus--builtin-lowering (file)
+  "Return the built-in lowering of FILE.
+The caller owns the error handling; this is the same parse, macro,
+scope and lower sequence `tl-corpus-lower-file' runs."
+  (let ((tree (tl-aldor-scope-annotate
+               (tl-aldor-macro-expand
+                (tl-aldor-parse-file
+                 file (list (tl-aldor-fricas-algebra-dir)))))))
+    (tl-aldor-lower (tl-abn--make :tree tree))))
+
+(defun tl-corpus--reference-lowering (file)
+  "Return the lowering of FILE's reference `aldor -Fabn' ABN.
+The corpus includes its own `#include \"aldor\"', so the reference
+compiler is linked against the `aldor' library."
+  (let ((abn (make-temp-file "tl-corpus-abn-" nil ".abn")))
+    (unwind-protect
+        (progn
+          (tl-aldor--run-compiler file abn "aldor")
+          (tl-aldor-lower-abn-file abn))
+      (when (file-exists-p abn)
+        (delete-file abn)))))
+
+(defun tl-corpus-lowering-difference (file)
+  "Return a plist describing the B.5 difference for FILE, or nil.
+The plist holds either :error (with :stage `builtin' or `reference')
+or the first :path, :ours and :ref of a normalised lowering
+difference.  A reference failure is recorded rather than signalled,
+so one unrepresentable ABN does not abort the corpus run."
+  (let ((rel (file-relative-name file tl-corpus-root)))
+    (condition-case err
+        (let ((ours (tl-corpus--builtin-lowering file)))
+          (condition-case ref-err
+              (let* ((ref (tl-corpus--reference-lowering file))
+                     (diff (tl-corpus-first-difference
+                            (cons 'Sequence
+                                  (tl-corpus-normalize-fresh ours))
+                            (cons 'Sequence
+                                  (tl-corpus-normalize-fresh ref)))))
+                (when diff
+                  (list :file rel
+                        :path (nth 0 diff)
+                        :ours (nth 1 diff)
+                        :ref (nth 2 diff))))
+            (error
+             (list :file rel :stage 'reference
+                   :error (error-message-string ref-err)))))
+      (error
+       (list :file rel :stage 'builtin
+             :error (error-message-string err))))))
+
+(defun tl-corpus-lowering-report ()
+  "Return one B.5 plist per corpus file that differs or fails."
+  (let (diffs)
+    (dolist (file (tl-corpus-files))
+      (let ((diff (tl-corpus-lowering-difference file)))
+        (when diff (push diff diffs))))
+    (nreverse diffs)))
+
+(defconst tl-corpus--known-reference-lowering-differences
+  '(("aldor_gloopd.as"
+     . "the reference compiler rejects the `extend List(T)' `<<' declaration: T is not known to have OutputType or PrimitiveType (missing <<)")
+    ("base/sal_iterable.as"
+     . "the reference `aldor.as' fails with `No meaning for identifier Boolean', leaving `Generator' unresolved in sal_iterable.as")
+    ("base/sal_syntax.as"
+     . "the reference `aldor.as' fails with `No meaning for identifier Boolean' and then faults with a segmentation violation")
+    ("lisp/sal_sexpr.as"
+     . "the reference `aldorio.as' fails with `No meaning for identifier File' and `WriterManipulator'")
+    ("util/sal_fname.as"
+     . "the reference `aldorio.as' fails with `No meaning for identifier File' and `WriterManipulator'"))
+  "Corpus lowering differences caused by the reference compiler, not by us.
+Each entry is (FILE . REASON); the report names the reason so a new
+difference is not mistaken for an accepted one.")
+
+(defun tl-corpus--known-reference-difference (file)
+  "Return the recorded reason for a reference-only lowering difference."
+  (cdr (assoc file tl-corpus--known-reference-lowering-differences)))
+
+(defun tl-corpus--print-lowering-difference (diff)
+  "Print one B.5 DIFF with its stage, file and (when present) position."
+  (cond
+   ((plist-get diff :error)
+    (princ (format "%s %s: %s%s\n"
+                   (if (eq (plist-get diff :stage) 'reference)
+                       "REFERENCE-ERROR" "BUILTIN-ERROR")
+                   (plist-get diff :file)
+                   (plist-get diff :error)
+                   (let ((reason
+                          (and (eq (plist-get diff :stage) 'reference)
+                               (tl-corpus--known-reference-difference
+                                (plist-get diff :file)))))
+                     (if reason (format "\n  known: %s" reason) "")))))
+   (t
+    (let ((reason (tl-corpus--known-reference-difference
+                   (plist-get diff :file))))
+      (princ (format "LOWERDIFF %s (path %S)%s\n  ours: %S\n  ref:  %S\n"
+                     (plist-get diff :file)
+                     (plist-get diff :path)
+                     (if reason (format "\n  known: %s" reason) "")
+                     (plist-get diff :ours)
+                     (plist-get diff :ref)))))))
+
 ;;; Entry points
 
 (defun tl-corpus-run ()
@@ -244,7 +393,21 @@ load."
         (tl-corpus--print-lower-result result))
       (princ (format "lower+emit+byte-compile: %d/%d accepted, %d refused\n"
                      accepted (length results) (length refused)))
-      (kill-emacs (if diffs 1 0)))))
+      (let* ((lower-diffs (tl-corpus-lowering-report))
+             (refused (cl-remove-if-not
+                       (lambda (d) (plist-get d :error)) lower-diffs))
+             (different (cl-remove-if
+                         (lambda (d) (plist-get d :error)) lower-diffs)))
+        (princ (format "\n== lowering differential (%d files) ==\n"
+                       (length files)))
+        (dolist (diff lower-diffs)
+          (tl-corpus--print-lowering-difference diff))
+        (princ (format "lowering: %d/%d match after fresh-name normalisation, %d differ, %d reference errors\n"
+                       (- (length files) (length lower-diffs))
+                       (length files)
+                       (length different)
+                       (length refused)))
+        (kill-emacs (if diffs 1 0))))))
 
 ;;; Tests
 
@@ -265,6 +428,19 @@ load."
     (should (equal (tl-corpus-position-at tree '(1 1))
                    '("a.as" 4 7)))))
 
+(ert-deftest tl-corpus-normalizes-fresh-generator-names ()
+  "Two lowerings that differ only in fresh-name numbering compare equal.
+The renaming is one-to-one, so a name reused in the same form still
+matches, while a different name stays a difference."
+  (should (equal (tl-corpus-normalize-fresh
+                  '(Let ((%gl1 1) (%gl2 2)) (Seq %gl1 %gl2)))
+                 (tl-corpus-normalize-fresh
+                  '(Let ((%gl3 1) (%gl4 2)) (Seq %gl3 %gl4)))))
+  (should-not (equal (tl-corpus-normalize-fresh
+                      '(Let ((%gl1 1) (%gl2 2)) (Seq %gl1 %gl1)))
+                     (tl-corpus-normalize-fresh
+                      '(Let ((%gl3 1) (%gl4 2)) (Seq %gl3 %gl4))))))
+
 (ert-deftest tl-corpus-parse-error-does-not-abort-the-run ()
   "An unreadable file is reported as a difference-shaped plist.
 The corpus runner must survive one bad file and keep going, so the
@@ -275,6 +451,23 @@ parse difference routine catches the reader's error and records it."
          (diff (tl-corpus-parse-difference missing)))
     (should (plist-get diff :error))
     (should (plist-get diff :file))))
+
+(ert-deftest tl-corpus-known-reference-differences-name-their-cause ()
+  "Every recorded reference-only failure explains itself by file.
+An unknown failure prints without a reason, so it is never mistaken
+for one of these."
+  (should (equal (mapcar #'car tl-corpus--known-reference-lowering-differences)
+                 '("aldor_gloopd.as"
+                   "base/sal_iterable.as"
+                   "base/sal_syntax.as"
+                   "lisp/sal_sexpr.as"
+                   "util/sal_fname.as")))
+  (dolist (pair tl-corpus--known-reference-lowering-differences)
+    (should (stringp (cdr pair)))
+    (should (> (length (cdr pair)) 20))
+    (should (eq (tl-corpus--known-reference-difference (car pair))
+                (cdr pair))))
+  (should-not (tl-corpus--known-reference-difference "unknown.as")))
 
 (ert-deftest tl-corpus-parse-differential ()
   "Every corpus file parses to the tree `aldor -Fap' writes."

@@ -13,7 +13,7 @@ should be added beside the open items with its acceptance criteria.
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1193/1193.
+- `make test` — the full ERT suite, currently 1211/1211.
 - `make gates` — the remaining gates in one command: 0 byte-compile
   warnings, no new normalized checkdoc warning against
   `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
@@ -306,7 +306,7 @@ criterion.
    byte-compiles the files it accepts; `make test` and `make compile`
    stay green.
 
-### Status at 2026-12-13
+### Status at 2026-12-22
 
 The text, layout and grammar tracks (A) are complete.  The in-process
 compilation path is also implemented: `tl-aldor-compile-file` accepts
@@ -340,16 +340,40 @@ Status of the B and C tracks:
   instead.  An application whose head still has no recoverable type is
   refused by name and position (`tl-aldor--builtin-type-dependency`),
   never guessed.
-- **B5 -- full differential corpus.**  Complete for the parse tree:
-  `tl-aldor-parse-sexpr` equals `aldor -Fap` on all 88 corpus files, and
-  `make corpus` reports the first difference with file, position and
-  the two subterms.  Lowering resolves exported names from the installed
-  `.asy` summaries; `.ao` archive bodies are still not loaded.
+- **B5 -- full differential corpus.**  Complete for both the parse tree
+  and the lowered forms.  `tl-aldor-parse-sexpr` equals `aldor -Fap` on
+  all 88 corpus files, and `make corpus` reports the first difference
+  with file, position and the two subterms.  The same run lowers the
+  reference `-Fabn` ABN of every file and compares it with the built-in
+  lowering after normalising fresh generator temporaries; a reference
+  file that `-Fabn` cannot lower is reported by stage and does not abort
+  the run.  On the latest full run all 88 files parse and lower, emit
+  and byte-compile in process; the lowering differential matches on 83
+  files with 0 differences and 5 reference failures.  The failures are
+  `aldor_gloopd.as` (the reference rejects its `extend List(T)' `<<'
+  declaration because `T' lacks `OutputType` or `PrimitiveType'),
+  `base/sal_iterable.as` and `base/sal_syntax.as` (the reference
+  `aldor.as' fails with `No meaning for identifier Boolean', and
+  `sal_syntax.as' then faults), and `lisp/sal_sexpr.as` and
+  `util/sal_fname.as` (the reference `aldorio.as' fails on `File' and
+  `WriterManipulator').  Lowering resolves exported names from the
+  installed `.asy` summaries; `.ao` archive bodies are still not loaded.
+  The five failures are recorded by file and reason in `test/corpus.el`;
+  the report names the stage and reason for each known file, and a new
+  difference is never silently accepted.
 - **C1/C2 -- full binding and inference.**  `import from` and
   parameterized domain instantiation resolve in the built-in path,
   drawing exported names and types from installed `.asy` summaries.
-  The remaining differences are `.ao`-only bodies and general
-  unification, not the syntax.
+  The parse oracle now covers the A1--A4 surface: two domains exporting
+  one operation name, a parameterized domain, a category `default`,
+  a `D has C` test, `extend D == add`, multi-clause literal patterns,
+  `#include "fricas"` (whole expanded tree, not just positions) and
+  `+->*`.  The scope regressions also pin local alias lookup, numeric
+  literal defaulting, import shadowing, Union branch imports, bracket
+  expectations, tuple and condition assignments, Cross inference,
+  overload scoring and generator element types.  The remaining
+  differences are `.ao`-only bodies and general unification, not the
+  syntax.
 - **C5 -- corpus lowering target.**  `make corpus` parses all 88
   files, runs macro expansion, scope annotation, lowering, emission and
   byte-compilation in process, and reports every refused file by stage
@@ -367,19 +391,19 @@ tree: the lowering also reads inferred syme types.  All five sites call
 `tl-abn-syme-type` (`termlisp-aldor.el`), and each needs a type that a
 scope pass over `Declare`/`Define` can reconstruct:
 
-1. `tl-aldor--arrow-branch-index` (:1812) — the first parameter type of
+1. `tl-aldor--arrow-branch-index` — the first parameter type of
    a syme's arrow type selects the overloaded clause a call payload
    belongs to.  From the `Declare` of each clause.
-2. `tl-aldor--resolve-type-alias` (:1831) — follows an `Id` type alias
+2. `tl-aldor--resolve-type-alias` — follows an `Id` type alias
    to a structural type before record/union projection.  From local
    `Declare`/`Define` bindings; no unification is needed.
-3. `tl-aldor--expr-type-sefo`, `Id` branch (:1861) — the static type
+3. `tl-aldor--expr-type-sefo`, `Id` branch — the static type
    of an identifier used as a payload, bracket argument or projection
    receiver.  From the scope entry for that name.
-4. `tl-aldor--expr-type-sefo`, `Apply` branch (:1867) — the result
+4. `tl-aldor--expr-type-sefo`, `Apply` branch — the result
    type of the callee's arrow type, or the owner's declaration type
    for an array/record projection.  From the callee's `Declare`.
-5. `tl-aldor--union-bracket-tag` (:1933) — the `original` syme's arrow
+5. `tl-aldor--union-bracket-tag` — the `original` syme's arrow
    type names the union branch a `bracket` call constructs.  From the
    per-branch `Declare`s of `bracket`, which the parser already sees as
    repeated clauses.
@@ -421,9 +445,10 @@ acceptance tests pass and `make compile` stays at 0 warnings.
   IR independently of the Aldor front end: every called name is
   defined or built in, arities match declarations, `Setq` targets are
   bound, constructors get their declared number of fields, and
-  `Break`/`Iterate` sit inside a loop.  Acceptance: each defect class
-  has a test that fails with a source position, and valid programs are
-  unchanged.
+  `Break`/`Iterate` sit inside a loop.  The `+->*` packed lambda has a
+  lexer test and an `aldor -Fap` oracle test, so the parser side of the
+  check is covered too.  Acceptance: each defect class has a test that
+  fails with a source position, and valid programs are unchanged.
 - **A5 — remaining ABN nodes.**  Implement the node kinds Aldor emits
   but the lowering still rejects: `Paren`, `Unit`, `Do`, `Let`,
   `Quote`, `Select`, `Try`/`Except`/`Raise`, `Delay`, `Fluid`, `Free`,
@@ -436,11 +461,14 @@ acceptance tests pass and `make compile` stays at 0 warnings.
 - **A6 — generated-code quality.**  Loop lowering must not leave
   unused lexical bindings; a liveness pass removes dead `Let`
   bindings and `Setq`s; simple constant folding removes `if t`/`if
-  nil`; every emitted top-level form carries the Aldor source position
-  (`file:line:col`), and emitter/verifier errors quote it.
-  Acceptance: the Aldor end-to-end files byte-compile without
-  `Unused lexical variable` warnings; folded branches disappear; a
-  failing emit names the source position.
+  nil` (including inside a `while` body); every emitted top-level form
+  carries the Aldor source position (`file:line:col`), and
+  emitter/verifier errors quote it.  Positions are read through the
+  first identifier below a non-`Id` node, and definition keys use the
+  source position, so two mangled definitions of one reserved name do
+  not collide.  Acceptance: the Aldor end-to-end files byte-compile
+  without `Unused lexical variable` warnings; folded branches
+  disappear; a failing emit names the source position.
 - **A7 — remaining control nodes and syme refs.**  `Raise` throws a
   record carrying the exception domain and its category chain; `Try`
   compiles to `Catch`/`Throw`, with `UnwindProtect` for `finally`;

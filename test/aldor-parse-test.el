@@ -190,12 +190,13 @@ comment."
 
 (ert-deftest tl-aldor-lexer-longest-operator ()
   "A multi-character operator wins over its prefix."
-  (should (equal (tl-aldor-parse-test--tokens "+-> + -> .. .")
-                 '((op "+->" ("<t>" 1 0) ("<t>" 1 3))
-                   (op "+" ("<t>" 1 4) ("<t>" 1 5))
-                   (op "->" ("<t>" 1 6) ("<t>" 1 8))
-                   (op ".." ("<t>" 1 9) ("<t>" 1 11))
-                   (op "." ("<t>" 1 12) ("<t>" 1 13))))))
+  (should (equal (tl-aldor-parse-test--tokens "+->* +-> + -> .. .")
+                 '((op "+->*" ("<t>" 1 0) ("<t>" 1 4))
+                   (op "+->" ("<t>" 1 5) ("<t>" 1 8))
+                   (op "+" ("<t>" 1 9) ("<t>" 1 10))
+                   (op "->" ("<t>" 1 11) ("<t>" 1 13))
+                   (op ".." ("<t>" 1 14) ("<t>" 1 16))
+                   (op "." ("<t>" 1 17) ("<t>" 1 18))))))
 
 (ert-deftest tl-aldor-lexer-number-edges ()
   "Radix fractions take upper-case digits; radix `0'/`1' are identifiers.
@@ -262,6 +263,40 @@ continues the token when a word or digit follows."
   "Return the first Id node in TREE named NAME."
   (cl-find-if (lambda (id) (eq (tl-abn-id-name id) name))
               (tl-aldor-parse-test--ids tree)))
+
+(defun tl-aldor-parse-test--compile-ap-include (file)
+  "Return the `aldor -Fap' tree for FILE with the FriCAS algebra path."
+  (let* ((dir (make-temp-file "tl-ap-inc-" t))
+         (ap (expand-file-name "t.ap" dir))
+         (algebra (expand-file-name "algebra" tl-aldor-fricas-dir)))
+    (unwind-protect
+        (progn
+          (let ((status (call-process (tl-aldor-program-path) nil nil nil
+                                      "-Y" algebra "-I" algebra
+                                      (concat "-Fap=" ap) file)))
+            (and (eq status 0)
+                 (file-exists-p ap)
+                 (tl-aldor-parse-test--read-ap ap))))
+      (delete-directory dir t))))
+
+(ert-deftest tl-aldor-parse-include-oracle ()
+  "`#include \"fricas\"' expands to the same tree as `aldor -Fap'.
+The unannotated comparison ignores positions, so it checks the header's
+declarations and the including file's item together."
+  (let ((algebra (expand-file-name "algebra" tl-aldor-fricas-dir)))
+    (skip-unless (file-exists-p (expand-file-name "fricas.as" algebra)))
+    (let* ((dir (make-temp-file "tl-inc-oracle-" t))
+           (file (expand-file-name "main.as" dir)))
+      (unwind-protect
+          (progn
+            (with-temp-file file
+              (insert "#include \"fricas\"\nx: Integer == 1;\n"))
+            (let ((ours (tl-aldor-parse-sexpr
+                         (tl-aldor-parse-file file (list algebra))))
+                  (ref (tl-aldor-parse-test--compile-ap-include file)))
+              (should ref)
+              (should (equal ours ref))))
+        (delete-directory dir t)))))
 
 (ert-deftest tl-aldor-parse-fricas-include ()
   "`#include \"fricas\"' parses and every Id keeps its own file and line.
@@ -399,6 +434,18 @@ base; `define' normalises away."
                  '(Define (Declare s Integer)
                           (Lambda (Comma (Declare a Integer)) Integer a)))))
 
+(ert-deftest tl-aldor-parse-packed-lambda ()
+  "A `+->*' lambda keeps all parameters in one `Comma' and is PLambda.
+Unlike `+->', the packed form is the multi-argument lambda the
+reference parser writes as `PLambda'."
+  (should (equal (tl-aldor-parse-test--sexpr
+                  "p: Integer == (a: Integer, b: Integer): Integer +->* a + b")
+                 '(Define (Declare p Integer)
+                          (PLambda (Comma (Declare a Integer)
+                                          (Declare b Integer))
+                                   Integer
+                                   (Apply + a b))))))
+
 (ert-deftest tl-aldor-parse-dom-valued-definition ()
   "A domain-valued body wraps the declared type in `(With TYPE ())'."
   (should (equal (tl-aldor-parse-test--sexpr
@@ -508,6 +555,17 @@ the parser builds first."
     "d: Integer == 2#101;\ne: String == \"a\\nb\";\n"
     "f(): Integer == 1;\ng(a: Integer)(b: Integer): Integer == a + b;\n"
     "h: (Integer -> Integer) == (a: Integer): Integer +-> a;\n"
+    "p: Integer == (a: Integer, b: Integer): Integer +->* a + b;\n"
+    ;; A1: two domains exporting the same name, a parameterized domain,
+    ;; a category default, and a compile-time `has' test.
+    "A: with { double: Integer -> Integer } == add { double(x: Integer): Integer == x + x };\nB: with { double: Integer -> Integer } == add { double(x: Integer): Integer == x * x };\n"
+    "P(T: Type): with { id: T -> T } == add { id(x: T): T == x };\n"
+    "define C: Category == with {\n  dflt: Integer -> Integer;\n  default dflt(n: Integer): Integer == n + 1;\n}\nA: C == add { }\n"
+    "C: Category == with { xx: Integer; }\nD: with { yy: Integer; } == add { yy: Integer == 1; }\nf(): Boolean == D has C;\n"
+    ;; A2: an `extend' body contributes real definitions.
+    "extend Integer: with { zzz: Integer } == add { zzz: Integer == 1; };\n"
+    ;; A3: several clauses of one operation, including a literal pattern.
+    "f(0): Integer == 1;\nf(n: Integer): Integer == n;\n"
     "i: Integer == [1, 2, 3].1;\nj: Integer == 'a, b';\n"
     "k: Integer == 1..5 by 2;\nl: Integer == a /\\ b;\n"
     "m: Integer == a \\/ b;\n"

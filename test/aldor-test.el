@@ -272,7 +272,22 @@
                  (list 'Declare nil (list 'Blank (intern "?")))))
   ;; Aldor digit-name escapes (\1 = name 1) read via Elisp's backslash.
   (let ((form (read (tl-abn--escape-pipes "(|name| . \\1)"))))
-    (should (equal (symbol-name (cdr form)) "1"))))
+    (should (equal (symbol-name (cdr form)) "1")))
+  ;; A bar-quoted operator doubles its backslash in ABN.  The reader
+  ;; must recover the single backslash of the source name `/\'.
+  (let ((form (read (tl-abn--escape-pipes "(|name| . |/\\\\|)"))))
+    (should (equal (symbol-name (cdr form)) "/\\")))
+  ;; The same name through `tl-abn-read-file', the path the compiler uses.
+  (let ((file (make-temp-file "tl-abn-pipe-" nil ".abn")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "((|Id| (|name| . |/\\\\|)) () ())\n"))
+          (should (equal (symbol-name
+                          (tl-abn-id-name
+                           (tl-abn-tree (tl-abn-read-file file))))
+                         "/\\")))
+      (delete-file file))))
 
 (ert-deftest tl-abn-syme-refs ()
   "Exporter, original, and source-position refs resolve through ABN."
@@ -558,7 +573,15 @@ The %p<i> placeholders become bound to the actual arguments."
   (should (equal (tl-emit-program '((define (g x) (if False 1 2))))
                  '((defun g (x) 2))))
   (should (equal (tl-emit-program '((define (h x) (if t 1 2))))
-                 '((defun h (x) 1)))))
+                 '((defun h (x) 1))))
+  ;; The same folding runs inside a loop body, where a constant branch
+  ;; must disappear without weakening the loop's own liveness rule.
+  (should (equal (tl-emit-program
+                  '((define (k n)
+                      (While (< n 10)
+                        (if nil (error "no") (Setq n (+ n 1)))))))
+                 '((defun k (n)
+                    (while (< n 10) (setq n (+ n 1))))))))
 
 (ert-deftest tl-emit-error-quotes-source-position ()
   "An emitter error names the definition's Aldor position."
@@ -569,6 +592,56 @@ The %p<i> placeholders become bound to the actual arguments."
                  :type 'termlisp-emit-error))
            (msg (error-message-string err)))
       (should (string-match-p "a\\.as:1:2" msg)))))
+
+(ert-deftest tl-aldor-node-position-reads-non-id-children ()
+  "A position inside an Apply or Lambda is found through its first Id.
+Only Id nodes carry `srcpos'; the enclosing node derives its position
+from the identifiers below it."
+  (let ((apply-node '(Apply (Id (srcpos "a.as" 3 4) (name . f))
+                            (LitInteger "1")))
+        (lambda-node '(Lambda (Comma) (Id (name . T))
+                              (Id (srcpos "a.as" 5 6) (name . x))
+                              (Label x (LitInteger "1")))))
+    (should (equal (tl-aldor--node-position apply-node) '("a.as" 3 4)))
+    (should (equal (tl-aldor--node-position lambda-node) '("a.as" 5 6)))
+    ;; An unsupported wrapper names the same position, not just its tag.
+    (let* ((err (should-error
+                 (tl-aldor-lower
+                  (tl-abn-resolve
+                   (list (list 'Bogus apply-node) (vector) (vector))))
+                 :type 'termlisp-aldor-error))
+           (msg (error-message-string err)))
+      (should (string-match-p "Bogus" msg))
+      (should (string-match-p "a\\.as:3:4" msg)))))
+
+(ert-deftest tl-aldor-define-mangle-keys-by-position ()
+  "Two definitions of one reserved name keep separate mangled targets.
+The source position is the definition key; keying only by the name
+would make the second clause overwrite the first."
+  (let* ((tree (list
+                'Sequence
+                (list 'Define
+                      (list 'Declare
+                            (list 'Id '(srcpos "a.as" 1 1)
+                                  (cons 'name '<<))
+                            (list 'Id (cons 'name 'T)))
+                      '(LitInteger "1"))
+                (list 'Define
+                      (list 'Declare
+                            (list 'Id '(srcpos "a.as" 2 1)
+                                  (cons 'name '<<))
+                            (list 'Id (cons 'name 'T)))
+                      '(LitInteger "2"))))
+         (abn (tl-abn--make :tree tree :symes [] :sefos []))
+         (first (nth 1 (nth 1 (nth 1 tree))))
+         (second (nth 1 (nth 1 (nth 2 tree)))))
+    (let ((tl-aldor--define-mangle nil))
+      (tl-aldor--scan-defines abn tree)
+      (should (= 2 (length tl-aldor--define-mangle)))
+      (should (tl-aldor--mangled-def first))
+      (should (tl-aldor--mangled-def second))
+      (should-not (eq (tl-aldor--mangled-def first)
+                      (tl-aldor--mangled-def second))))))
 
 
 (ert-deftest tl-emit-default-constructors ()

@@ -51,11 +51,13 @@ downcased, while a name that already has a lowercase letter is kept."
 
 (defun tl-aldor-asy--fix-symbol (symbol)
   "Return SYMBOL with its archive quoting removed.
-`|String|' becomes `String'; the escaped `|hash|' placeholder becomes
-the operator `#'."
+`|String|' becomes `String'.  The archive spells the operator `#' as
+`|#|', which `tl-aldor-asy--read-file' rewrites to a private
+placeholder before reading; a real operation named `hash' is also
+written `|hash|', so the two must not share a spelling."
   (let ((text (symbol-name symbol)))
     (cond
-     ((equal text "|hash|") (intern "#"))
+     ((equal text "|termlisp-asy-sharp|") (intern "#"))
      ((and (> (length text) 1)
            (eq (aref text 0) ?|)
            (eq (aref text (1- (length text))) ?|))
@@ -79,24 +81,29 @@ its tail as the start of a block comment."
     (insert-file-contents file)
     (goto-char (point-min))
     (while (search-forward "|#|" nil t)
-      (replace-match "|hash|" t t))
+      (replace-match "|termlisp-asy-sharp|" t t))
     (goto-char (point-min))
     (tl-aldor-asy--fix-tree (read (current-buffer)))))
 
-(defun tl-aldor-asy--type (node)
+(defun tl-aldor-asy--type (node &optional self)
   "Convert archive type NODE to the annotated shape the lowering reads.
 Every bare name becomes an `Id'; a `Declare' keeps only its name and
-type, dropping the archive's property alist."
+type, dropping the archive's property alist.  SELF, the domain whose
+summary declares the type, resolves `%' to that domain, since an
+export's `%' means the exporting domain and not an anonymous type."
   (cond
    ((symbolp node)
-    (tl-abn-id (tl-aldor-asy--canonical-name node)))
+    (if (and self (eq (tl-aldor-asy--canonical-name node) '%))
+        (tl-abn-id self)
+      (tl-abn-id (tl-aldor-asy--canonical-name node))))
    ((not (consp node)) node)
    ((eq (car node) 'Declare)
     (list 'Declare
-          (tl-aldor-asy--type (nth 1 node))
-          (tl-aldor-asy--type (nth 2 node))))
+          (tl-aldor-asy--type (nth 1 node) self)
+          (tl-aldor-asy--type (nth 2 node) self)))
    (t
-    (cons (car node) (mapcar #'tl-aldor-asy--type (cdr node))))))
+    (cons (car node) (mapcar (lambda (x) (tl-aldor-asy--type x self))
+                             (cdr node))))))
 
 (defun tl-aldor-asy--exports (declare)
   "Return (NAME . ENTRIES) for one top-level archive DECLARE.
@@ -107,7 +114,7 @@ ENTRIES is a list of (EXPORT-NAME SRCPOS . TYPE) in archive order."
       (dolist (entry (cdr (assq key (nth 3 declare))))
         (when (and (consp entry) (eq (car entry) 'Declare))
           (let ((export (tl-aldor-asy--canonical-name (nth 1 entry)))
-                (type (tl-aldor-asy--type (nth 2 entry))))
+                (type (tl-aldor-asy--type (nth 2 entry) name)))
             (when (and export type)
               (push (cons export (cons nil type)) entries))))))
     (cons name (nreverse entries))))
@@ -123,9 +130,41 @@ ENTRIES is a list of (EXPORT-NAME SRCPOS . TYPE) in archive order."
                             #'string<)))))
     files))
 
+(defun tl-aldor-asy--domain-params (declare)
+  "Return the type parameter names of archive DECLARE, or nil.
+The archive records a parameterised domain's arguments in the `Define'
+that follows its name, as `(Apply -> (Declare t Type) ...)'."
+  (let* ((define (nth 2 declare))
+         (type (cond
+                ((and (consp define) (eq (car define) 'Define))
+                 (nth 1 define))
+                ((and (consp define) (eq (car define) 'Apply))
+                 define)
+                (t nil))))
+    (when (and (tl-abn-node-p type 'Apply)
+               (let ((head (nth 1 type)))
+                 (eq (if (symbolp head) head (tl-abn-id-name head)) '->)))
+      (let ((params (nth 2 type)))
+        (delq nil
+              (mapcar (lambda (param)
+                        (when (tl-abn-node-p param 'Declare)
+                          (let ((name (nth 1 param)))
+                            (tl-aldor-asy--canonical-name
+                             (if (symbolp name) name (tl-abn-id-name name))))))
+                      (cond
+                       ((tl-abn-node-p params 'Comma) (cdr params))
+                       ((tl-abn-node-p params 'Declare) (list params))
+                       (t nil))))))))
+
+(defvar tl-aldor-asy--params-index nil
+  "Cached domain-to-type-parameter table built with the export index.")
+
 (defun tl-aldor-asy--build-index ()
-  "Return a hash table mapping canonical domain names to export entries."
+  "Return a hash table mapping canonical domain names to export entries.
+The domain type parameters found in the same pass are cached in
+`tl-aldor-asy--params-index'."
   (let ((index (make-hash-table :test #'eq)))
+    (setq tl-aldor-asy--params-index (make-hash-table :test #'eq))
     (dolist (file (tl-aldor-asy--files))
       (condition-case nil
           (let ((tree (tl-aldor-asy--read-file file)))
@@ -134,6 +173,10 @@ ENTRIES is a list of (EXPORT-NAME SRCPOS . TYPE) in archive order."
                 (let* ((pair (tl-aldor-asy--exports declare))
                        (name (car pair))
                        (entries (cdr pair)))
+                  (when name
+                    (let ((params (tl-aldor-asy--domain-params declare)))
+                      (when params
+                        (puthash name params tl-aldor-asy--params-index))))
                   (when (and name entries)
                     (puthash name
                              (append entries (gethash name index))
@@ -156,18 +199,25 @@ ENTRIES is a list of (EXPORT-NAME SRCPOS . TYPE) in archive order."
          (equal (tl-abn-id-name (nth 1 type)) '->))))
 
 (defun tl-aldor-asy--unique (entries)
-  "Return ENTRIES with one entry per name, preferring an arrow type."
-  (let ((table (make-hash-table :test #'eq))
-        (order nil))
+  "Return ENTRIES with exact duplicates removed.
+Entries for the same name but different types are overloads and are
+kept in archive order; the scope pass scores every candidate."
+  (let ((seen (make-hash-table :test #'equal))
+        (out nil))
     (dolist (entry entries)
-      (let* ((name (car entry))
-             (old (gethash name table)))
-        (unless old (push name order))
-        (when (or (null old)
-                  (and (tl-aldor-asy--arrow-entry-p entry)
-                       (not (tl-aldor-asy--arrow-entry-p old))))
-          (puthash name entry table))))
-    (mapcar (lambda (name) (gethash name table)) (nreverse order))))
+      (unless (gethash entry seen)
+        (puthash entry t seen)
+        (push entry out)))
+    (nreverse out)))
+
+(defun tl-aldor-asy-domain-params (domain)
+  "Return the type parameter names of DOMAIN from its archive summary.
+The names are canonicalised the way `-Fabn' writes them.  A domain
+without a summary or without parameters yields nil."
+  (tl-aldor-asy-index)
+  (and tl-aldor-asy--params-index
+       (gethash (tl-aldor-asy--canonical-name domain)
+                tl-aldor-asy--params-index)))
 
 (defun tl-aldor-asy-exports (domain)
   "Return the exported entries of DOMAIN, or nil when no summary has it.
@@ -185,6 +235,27 @@ stands for the union of every summary in the index."
         (tl-aldor-asy--unique all)))
      (t
       (tl-aldor-asy--unique (gethash name index))))))
+
+(defun tl-aldor-asy-exports-with-domain (domain)
+  "Return DOMAIN's exported entries paired with their exporting domain.
+Each result is (EXPORTING-DOMAIN . ENTRY).  The pseudo-domain
+`AldorLib' unions every summary in the index while preserving each
+entry's real exporting domain, which the reference ABN records as
+the syme's exporter and the lowering needs to name the right method."
+  (let* ((name (tl-aldor-asy--canonical-name domain))
+         (index (tl-aldor-asy-index))
+         (seen (make-hash-table :test #'equal))
+         (out nil))
+    (cl-labels ((add (owner entries)
+                  (dolist (entry entries)
+                    (let ((pair (cons owner entry)))
+                      (unless (gethash pair seen)
+                        (puthash pair t seen)
+                        (push pair out))))))
+      (if (eq name 'AldorLib)
+          (maphash (lambda (owner entries) (add owner entries)) index)
+        (add name (gethash name index))))
+    (nreverse out)))
 
 (provide 'termlisp-aldor-asy)
 ;;; termlisp-aldor-asy.el ends here

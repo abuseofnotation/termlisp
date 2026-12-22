@@ -174,6 +174,38 @@ the same forms as `-Fabn' without an inferred type."
                        (tl-aldor-builtin-test--reference-forms as-file)))
       (delete-file as-file))))
 
+(ert-deftest tl-aldor-builtin-lowers-categories-and-extends ()
+  "Category defaults, `extend' and imports lower like the reference.
+The fixture also exercises `#include \"fricas\"': both front ends read
+the header's declarations before the program's own definitions."
+  (skip-unless (tl-aldor-available-p))
+  (let ((as-file (tl-aldor-builtin-test--write
+                  (concat "#include \"fricas\"\n"
+                          "import from Integer, Boolean;\n"
+                          "define DCat: Category == with {\n"
+                          "  val: Integer -> Integer;\n"
+                          "  default val(n: Integer): Integer == n + 1;\n"
+                          "}\n"
+                          "ADom: DCat == add {\n"
+                          "  val(n: Integer): Integer == n + n;\n"
+                          "}\n"
+                          "BDom: DCat == add { }\n"
+                          "extend ADom: with { twice: Integer -> Integer } == add {\n"
+                          "  twice(n: Integer): Integer == n + n;\n"
+                          "}\n"
+                          "g(): Integer == {\n"
+                          "  import from ADom;\n"
+                          "  val 3 + twice 4\n"
+                          "};\n"
+                          "h(): Integer == {\n"
+                          "  import from BDom;\n"
+                          "  val 3\n"
+                          "};\n"))))
+    (unwind-protect
+        (should (equal (tl-aldor-builtin-test--builtin-forms as-file)
+                       (tl-aldor-builtin-test--reference-forms as-file)))
+      (delete-file as-file))))
+
 (ert-deftest tl-aldor-builtin-lowers-a-chained-field-assignment ()
   "`r.a := r.b := v' writes both fields and yields V.
 The inner assignment sits in expression position, so the expression
