@@ -1760,6 +1760,73 @@ qualified domain selections, aggregate brackets, block-level imports
 and an `#include "fricas"` header; `TODO.md` records the remaining
 `.ao` body work.
 
+#### Limits and explicit refusals
+
+The built-in path refuses what it cannot lower instead of guessing.  A
+refusal signals `termlisp-aldor-error` (or `termlisp-parse-error` during
+macro expansion) and names the construct and its source position when
+one is available.  The concrete cases are:
+
+- **Archive bodies and macros.**  Neither path loads `#library` `.ao`
+  archive bodies.  The built-in path reads installed `.asy` export
+  summaries for imported names and types and expands macros written in
+  the source or its includes, but it cannot execute an archive function
+  body or expand a macro that exists only in an `.ao`.
+- **Unresolved names and unrecoverable calls.**  Every name the scope
+  pass cannot resolve, whether in an expression or a type, is recorded
+  with its source position and never interned.  An application whose
+  head is an identifier with no recoverable syme type is refused as
+  `Application of |NAME| at FILE:LINE:COL needs an inferred syme type`.
+  Scope inference is declaration-driven -- written `Declare` and arrow
+  types, local aliases, lambdas, applications, projections and
+  aggregate/bracket expectations -- not a general inference of every
+  expression shape.  With `:fallback t`, the reference compiler is then
+  tried and `tl-aldor--last-fallback-reason` records this reason.
+- **ABN nodes without a lowering.**  A `Quote` node is refused as
+  `Unsupported ABN node |Quote|` (the parser never constructs it; only
+  a legacy `.abn` file can contain it), as is any other ABN tag the
+  lowerer does not handle.
+- **Assignment targets.**  Statement assignment supports a variable, a
+  `Record`/`Union` field (`r.f := v`), an array or string element
+  (`a(i) := v` when the receiver type supplies the array or `set!`
+  operation), and tuple assignment `(a, b) := ...` whose targets are
+  simple variables.  Other left-hand sides are refused as
+  `Unsupported assignment target`.  In expression position the receiver
+  of a field or element write must be a real variable (a parameter or a
+  loop-promoted local), not a substitution-bound local; otherwise
+  `Expression assignment to non-variable` is signalled.
+- **Statements, `where` and locals.**  A non-final sequence element
+  must be a supported local, import, define, assignment, `Repeat`,
+  `Exit`, `Return`, nested `Sequence` or handled control/effectful form
+  (`If`, `Break`, `Iterate`, `Apply`, `Yield`, `Generate`, `Where`,
+  `Assert`, `Goto`); any other non-final element is refused as
+  `Unsupported sequence element |TAG|`.  A `where` block accepts
+  `Define` items (ordinary definitions or compile-time type aliases);
+  other items are refused as `Unsupported where element |TAG|`.
+  `local` must be a declaration (`local x: T;`) or an initialized
+  declaration (`local x: T := e;`).
+- **Loops and generators.**  Iterators are `while`, `for ... in` and
+  `repeat` (including lockstep multiple iterators and `|` filters).
+  The target of a `for` or `collect` must be one variable name;
+  destructuring targets are refused as `unsupported for-loop target`
+  (or `collect without a variable`), and an iterator kind other than
+  `while` or `for` is refused as `Unsupported loop iterator |TAG|`.
+  `collect` requires a `for` generator.  `yield` is legal only inside a
+  generator and `break`/`iterate` only inside a loop.
+- **Unions and cases.**  Union construction (`union v`, bracket
+  construction) and `case` require a resolved `Union` type and branch
+  tag.  Missing or ambiguous branches are refused
+  (`union without an identifiable branch`, `union branch not in type`,
+  `No union branch |TAG|`, `union bracket without an identifiable
+  branch`), and `case` off a union is refused as `case is only
+  supported on unions`.
+- **Parameters and macros.**  A function or lambda parameter must lower
+  to an identifier (an `Id` or a `Declare` around one); a parameter
+  shape with no name is refused as `Unsupported parameter`.  Local
+  macro usage is also bounded: a macro that expands to itself and a
+  macro call with the wrong argument count are refused as
+  `termlisp-parse-error` at the use-site position.
+
 On `dev`, `make corpus` runs both corpus-wide checks in one command.
 It compares `tl-aldor-parse-sexpr` with `aldor -Fap` for all 88 files
 under `aldor/lib/aldor/src` and reports the first difference with its
