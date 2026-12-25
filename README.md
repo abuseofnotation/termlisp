@@ -1737,17 +1737,28 @@ The scope pass then splices the declarations the source actually writes
 lambda, the result of an application whose head has an arrow type, and
 a bracket value whose binding declares a `Record` or `Union`.
 Together these cover the five lowering sites inventoried under B1 in
-`TODO.md`.  `import from` bindings and names exported from installed
-libraries come from the `.asy` export summaries read by
-`termlisp-aldor-asy.el`, so a domain's exported names and types resolve
-without loading `.ao` archive bodies.  General unification is still out
-of scope, so an application whose head has no recoverable type is
-refused by name and position rather than guessed.  With `:fallback t`,
+`TODO.md`.  It also reconstructs the reference ABN's `exporter` and
+`original` syme links, resolves `import from`, qualified `D.op`/`op$D`
+selections and parameterized domain instantiations, and instantiates
+and matches member schemes with structural unification and an occurs
+check.  `import` declarations are visible throughout their block while
+block-local declarations still shadow imported members, and the FriCAS
+library-name and `Integer` operation tables reproduce the reference
+`#include "fricas"` prelude, including `Enumeration(x)`'s implicit type
+parameter.  Names exported from installed libraries come from the
+`.asy` export summaries read by `termlisp-aldor-asy.el`, so a domain's
+exported names and types resolve without loading `.ao` archive bodies.
+A name that cannot be resolved is recorded with its source position and
+an application whose head has no recoverable type is refused by name
+and position rather than guessed or silently interned; constructs
+outside the supported subset are likewise refused.  With `:fallback t`,
 the reference `-Fabn` compiler then runs and
 `tl-aldor--last-fallback-reason` records why.  The oracle test compares
 the built-in and reference lowerings on fixtures with and without
-macros, and on a fixture with a category default, an `extend` and an
-`#include "fricas"`; `TODO.md` records the remaining inference work.
+macros, and on fixtures with category defaults, `extend`, direct and
+qualified domain selections, aggregate brackets, block-level imports
+and an `#include "fricas"` header; `TODO.md` records the remaining
+`.ao` body work.
 
 On `dev`, `make corpus` runs both corpus-wide checks in one command.
 It compares `tl-aldor-parse-sexpr` with `aldor -Fap` for all 88 files
@@ -2009,7 +2020,7 @@ make clean     ; remove .elc files
 ```
 
 The ERT suite, the extra gates and the benchmark live on `dev`: `make
-test` runs the 1211 tests, `make gates` runs the byte-compile,
+test` runs the 1219 tests, `make gates` runs the byte-compile,
 checkdoc-baseline, reader, autoload-prefix and kind-oracle checks in one
 command, and `make bench` prints parse throughput.
 

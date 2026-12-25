@@ -53,6 +53,64 @@ A parameter written without a type annotation takes the type named by
 a `default' declaration of the same parameter name; inside a domain
 body it otherwise takes the self type `%'.")
 
+(defvar tl-aldor-scope--unresolved nil
+  "List of (NAME SRCPOS) entries left unbound by the last scope pass.
+Each Id is recorded once at its own source position, so a caller can
+report an unresolved name instead of silently interning it.")
+
+(defvar tl-aldor-scope--unresolved-seen nil
+  "Hash table used to record each unresolved name/position once.")
+
+(defvar tl-aldor-scope--syme-cache nil
+  "Cache of canonical declaration symes for the current pass.
+Keys are (NAME SRCPOS), and values are syme alists.  A use site points
+its `original' cell at the declaration's syme, never at itself.")
+
+(defvar tl-aldor-scope--fresh-counter 0
+  "Counter for fresh inference type variables in the current pass.")
+
+(defvar tl-aldor-scope--var-subst nil
+  "Substitution alist for inference variables introduced by unification.")
+
+(defun tl-aldor-scope-unresolved ()
+  "Return the unresolved (NAME SRCPOS) entries recorded by the last pass."
+  (copy-sequence tl-aldor-scope--unresolved))
+
+(defun tl-aldor-scope--record-unresolved (name src)
+  "Record NAME at source position SRC as unresolved.
+The same name at the same position is recorded once; the Id stays
+without a syme instead of being interned into a synthetic binding."
+  (when (and name
+             (not (memq name '(bracket case union)))
+             (not (and tl-aldor-scope--unresolved-seen
+                       (gethash (list name src)
+                                tl-aldor-scope--unresolved-seen))))
+    (when tl-aldor-scope--unresolved-seen
+      (puthash (list name src) t tl-aldor-scope--unresolved-seen))
+    (setq tl-aldor-scope--unresolved
+          (append tl-aldor-scope--unresolved
+                  (list (list name src))))))
+
+(defun tl-aldor-scope--fricas-tree-p (tree)
+  "Return non-nil when TREE contains nodes from the FriCAS header."
+  (let ((found nil))
+    (cl-labels
+        ((walk (node)
+           (when (and (consp node) (not found))
+             (if (eq (car node) 'Id)
+                 (let* ((src (tl-abn-id-srcpos node))
+                        (name (and src (car src)))
+                        (base (and name
+                                   (file-name-nondirectory name))))
+                   (when (or (equal base "fricas.as")
+                             (equal base "fricas"))
+                     (setq found t)))
+               (when (listp (cdr node))
+                 (dolist (child (cdr node))
+                   (walk child)))))))
+      (walk tree))
+    found))
+
 (defun tl-aldor-scope--canonical-name (name)
   "Return NAME as the `-Fabn' reader writes it.
 The reference S-expression writer downcases an identifier that has no
@@ -92,13 +150,18 @@ This is a no-op for names that already carry a lowercase letter."
 
 ;;; Environment entries
 
-(defun tl-aldor-scope--entry (name src type &optional kind domain exporter)
+(defun tl-aldor-scope--entry (name src type &optional kind domain exporter
+                                   exporter-type original lib)
   "Return a scope entry for NAME at SRC with TYPE.
 KIND is `import', `member', `def', `alias', `value' or `param'.
 DOMAIN is the exporting domain, when known.  EXPORTER is the domain
 that actually exports the name through an archive summary, when
-known; it lets the lowering find the owner of a source-less export."
-  (list name src type kind domain exporter))
+known; it lets the lowering find the owner of a source-less export.
+EXPORTER-TYPE is the type expression of the exporting domain (an
+applied domain such as `P(Integer)' rather than only its head),
+ORIGINAL is the canonical declaration syme a use site points at, and
+LIB is the archive library declaring an imported export."
+  (list name src type kind domain exporter exporter-type original lib))
 
 (defun tl-aldor-scope--entry-name (entry)
   "Return ENTRY's name."
@@ -124,14 +187,274 @@ known; it lets the lowering find the owner of a source-less export."
   "Return the archive domain exporting ENTRY, or nil."
   (nth 5 entry))
 
+(defun tl-aldor-scope--entry-exporter-type (entry)
+  "Return the exporting domain type expression of ENTRY, or nil."
+  (nth 6 entry))
+
+(defun tl-aldor-scope--entry-original (entry)
+  "Return the canonical declaration syme recorded on ENTRY, or nil."
+  (nth 7 entry))
+
+(defun tl-aldor-scope--entry-lib (entry)
+  "Return the archive library recorded on ENTRY, or nil."
+  (nth 8 entry))
+
+(defun tl-aldor-scope--compact-tree (tree)
+  "Replace every syme annotation in TREE with a compact snapshot.
+The reference ABN keeps symes in a shared side table, so its type
+expressions are small and share declaration symes through indices.
+The built-in pass carries cells directly; after resolution this pass
+copies types without live AST links, turns domain/category types into
+their marker strings, and gives each use site an independent
+`original' declaration syme.  Cycles are broken by keeping a shallow
+reference when a syme is already being copied."
+  (let ((syme-memo (make-hash-table :test #'eq))
+        (orig-memo (make-hash-table :test #'eq))
+        (type-memo (make-hash-table :test #'eq))
+        (active (make-hash-table :test #'eq))
+        (compacted (make-hash-table :test #'eq))
+        (seen (make-hash-table :test #'eq)))
+    (cl-labels
+        ((append-cell (syme cell)
+           (if cell
+               (append syme (list cell))
+             syme))
+         (copy-cell-data (cell)
+           (cons (car cell) (copy-tree (cdr cell))))
+         (compact-syme (syme &optional original-p)
+           (cond
+            ((not (consp syme)) syme)
+            ((gethash syme compacted) syme)
+            ((gethash syme active)
+             ;; A self-referential type in a declaration syme: keep a
+             ;; shallow copy rather than building a cons cycle.
+             (let ((shallow (list (cons 'name (tl-abn-syme-name syme)))))
+               (dolist (cell (cdr syme))
+                 (when (memq (car cell) '(name srcpos lib))
+                   (unless (eq (car cell) 'name)
+                     (setq shallow (append-cell shallow
+                                                (copy-cell-data cell))))))
+               shallow))
+            (t
+             (let* ((memo (if original-p orig-memo syme-memo))
+                    (hit (gethash syme memo)))
+               (or hit
+                   (let ((new (list (cons 'name (tl-abn-syme-name syme))))
+                         (extras nil))
+                     (puthash syme new memo)
+                     (puthash new t compacted)
+                     (puthash syme t active)
+                     (dolist (cell (cdr syme))
+                       (let ((key (car cell))
+                             (val (cdr cell)))
+                         (cond
+                          ((eq key 'name) nil)
+                          ((eq key 'type)
+                           (setq new (append-cell
+                                      new
+                                      (cons 'type (compact-type val)))))
+                          ((eq key 'exporter)
+                           (setq new (append-cell
+                                      new
+                                      (cons 'exporter
+                                            (compact-exporter val)))))
+                          ((memq key '(original implicit))
+                           (setq new (append-cell
+                                      new
+                                      (cons key
+                                            (compact-syme val t)))))
+                          ((eq key 'srcpos)
+                           (setq new (append-cell
+                                      new (copy-cell-data cell))))
+                          ((eq key 'lib)
+                           (setq new (append-cell
+                                      new (copy-cell-data cell))))
+                          ((eq key 'domain)
+                           (setq extras (append-cell
+                                         extras
+                                         (cons 'domain val))))
+                          ((eq key 'bound)
+                           (setq extras (append-cell
+                                         extras
+                                         (cons 'bound val))))
+                          (t
+                           (push (copy-cell-data cell) extras)))))
+                     (remhash syme active)
+                     (setq new (append new (nreverse extras)))
+                     (setq new
+                           (sort new
+                                 (lambda (a b)
+                                   (let ((rank '((name . 0)
+                                                 (srcpos . 1)
+                                                 (type . 2)
+                                                 (exporter . 3)
+                                                 (typeCode . 4)
+                                                 (original . 5)
+                                                 (implicit . 6)
+                                                 (lib . 7)
+                                                 (domain . 8)
+                                                 (bound . 9))))
+                                     (< (or (cdr (assq (car a) rank)) 10)
+                                        (or (cdr (assq (car b) rank)) 10))))))
+                     (puthash syme new memo)
+                     (puthash new t compacted)
+                     new))))))
+         (compact-exporter (value)
+           (cond
+            ((null value) nil)
+            ((tl-abn-node-p value 'Id) (compact-type value))
+            ((memq (car-safe value) '(Apply Comma Declare With Add
+                                      Define Label Qualify))
+             (compact-type value))
+            ((and (consp value)
+                  (or (eq (car-safe (car value)) 'lib)
+                      (assq 'lib value)))
+             (copy-tree value))
+            ((consp value) (compact-type value))
+            (t value)))
+         (compact-type (node)
+           (cond
+            ((not (consp node)) node)
+            ((gethash node type-memo)
+             (gethash node type-memo))
+            ((tl-abn-node-p node 'Id)
+             (let ((copy (list 'Id)))
+               (dolist (cell (cdr node))
+                 (if (and (consp cell) (eq (car cell) 'syme))
+                     (setq copy
+                           (append copy
+                                   (list (cons 'syme
+                                               (compact-syme
+                                                (cdr cell))))))
+                   (setq copy
+                         (append copy (list (copy-cell-data cell))))))
+               (puthash node copy type-memo)
+               copy))
+            (t
+             (let ((copy (list (car node))))
+               (puthash node copy type-memo)
+               (dolist (child (cdr node))
+                 (setq copy
+                       (append copy
+                               (list (if (consp child)
+                                         (compact-type child)
+                                       child)))))
+               (puthash node copy type-memo)
+               copy)))))
+      (cl-labels ((walk (node)
+                  (when (and (consp node) (not (gethash node seen)))
+                    (puthash node t seen)
+                    (if (tl-abn-node-p node 'Id)
+                        (let ((cell (assq 'syme (cdr node))))
+                          (when cell
+                            (setcdr cell (compact-syme (cdr cell)))))
+                      (dolist (child (cdr node))
+                        (when (consp child)
+                          (if (and (symbolp (car child))
+                                   (memq (car child)
+                                         '(name syme srcpos bound type
+                                                exporter original domain
+                                                state tposs implicit
+                                                typeCode)))
+                              nil
+                            (walk child))))))))
+        (walk tree)))
+    tree))
+
+(defun tl-aldor-scope--canonical-syme (name src type &optional lib)
+  "Return the canonical declaration syme for NAME at SRC with TYPE.
+The syme is shared by the declaration and by use sites that point
+their `original' cell at it.  A source-less archive export gets a
+fresh syme so overloads of one name keep distinct original signatures.
+LIB, when non-nil, names the archive library declaring the export."
+  (if (and src tl-aldor-scope--syme-cache)
+      (let* ((key (list name src))
+             (cached (gethash key tl-aldor-scope--syme-cache)))
+        (or cached
+            (let ((syme (list (cons 'name name)
+                              (cons 'srcpos src))))
+              (when type
+                (setq syme (append syme (list (cons 'type type)))))
+              (when lib
+                (setq syme (append syme (list (cons 'lib lib)))))
+              (puthash key syme tl-aldor-scope--syme-cache)
+              syme)))
+    (let ((syme (list (cons 'name name))))
+      (when src (setq syme (append syme (list (cons 'srcpos src)))))
+      (when type (setq syme (append syme (list (cons 'type type)))))
+      (when lib (setq syme (append syme (list (cons 'lib lib)))))
+      syme)))
+
 (defun tl-aldor-scope--asy-entries (domain)
   "Return the archive exports of DOMAIN as scope entries."
   (mapcar (lambda (pair)
-            (let ((entry (cdr pair))
-                  (owner (car pair)))
-              (tl-aldor-scope--entry (car entry) (cadr entry) (cddr entry)
-                                     'import owner owner)))
+            (let* ((entry (cdr pair))
+                   (owner (car pair))
+                   (name (car entry))
+                   (type (cddr entry))
+                   (raw-type (or (tl-aldor-asy-original-type entry) type))
+                   (lib (tl-aldor-asy-library-for owner name))
+                   (original (tl-aldor-scope--canonical-syme
+                              name nil raw-type lib)))
+              (tl-aldor-scope--entry name (cadr entry) type
+                                     'import owner owner
+                                     (tl-abn-id owner) original lib)))
           (tl-aldor-asy-exports-with-domain domain)))
+
+(defun tl-aldor-scope--prelude-entries ()
+  "Return visible prelude/domain-name entries for this pass.
+Every top-level domain, category and type declared by an installed
+`.asy' summary is a type name in the prelude.  The archive summary
+names the library file in which the declaration lives; the reference
+ABN records that as the syme's `exporter' library cell.  A few
+language names (`Integer', the `Machine' type exports, library names)
+have no standalone summary and are supplied explicitly."
+  (let ((seen (make-hash-table :test #'eq))
+        (out nil))
+    (cl-labels ((add (name lib)
+                  (let ((canonical (tl-aldor-scope--canonical-name name)))
+                    (when (and canonical (not (gethash canonical seen)))
+                      (puthash canonical t seen)
+                      (push (tl-aldor-scope--entry
+                             canonical nil nil 'prelude nil nil
+                             (list (cons 'lib lib)))
+                            out)))))
+      (dolist (decl (tl-aldor-asy-declarations))
+        (let ((name (plist-get decl :name))
+              (lib (plist-get decl :lib)))
+          (add name lib)))
+      ;; The `Machine' domain exports primitive type names that the
+      ;; language treats as prelude types in signatures even though
+      ;; they have no top-level summary of their own.
+      (dolist (name '(SInt BInt Word Char Bool Nil Arr XByte HInt
+                      SFlo DFlo Ptr Rec))
+        (add name (if tl-aldor-asy--fricas-p "minimach.ao" "sal_lang.ao")))
+      (dolist (pair (if tl-aldor-asy--fricas-p
+                        '((Integer . "axextend.ao")
+                          (SingleInteger . "axextend.ao")
+                          (Float . "axlit.ao")
+                          (SingleFloat . "axlit.ao")
+                          (DoubleFloat . "axlit.ao")
+                          (Complex . "COMPCAT.ao")
+                          (AldorLib . "sal_aldor.ao")
+                          (FriCASLib . "fricas.ao"))
+                      '((Integer . "sal_int.ao")
+                        (SingleInteger . "sal_int.ao")
+                        (Float . "sal_float.ao")
+                        (SingleFloat . "sal_sfloat.ao")
+                        (DoubleFloat . "sal_dfloat.ao")
+                        (Complex . "sal_complex.ao")
+                        (AldorLib . "sal_aldor.ao")
+                        (FriCASLib . "fricas.ao"))))
+        (add (car pair) (cdr pair)))
+      ;; The FriCAS algebra directory carries no `.asy' summaries, but
+      ;; the reference compiler still exposes every name in its shared
+      ;; library table as a prelude type.  Fill those in when no
+      ;; installed summary supplied them (OutputForm, Fraction, Table).
+      (when tl-aldor-asy--fricas-p
+        (dolist (pair tl-aldor-asy--fricas-libraries)
+          (add (car pair) (cdr pair)))))
+    (nreverse out)))
 
 (defun tl-aldor-scope--resolve-type-instance (type env globals)
   "Resolve aliases and the self type `%' inside TYPE under ENV and GLOBALS.
@@ -185,25 +508,61 @@ GLOBALS resolve aliases and parameters in the target."
          ;; its exported declarations live in the source value instead.
          (source-entries
           (unless (tl-aldor-scope--asy-entries domain)
-            (mapcar (lambda (entry)
-                      (tl-aldor-scope--entry
-                       (tl-aldor-scope--entry-name entry)
-                       nil
-                       (tl-aldor-scope--entry-type entry)
-                       'import domain domain))
-                    (tl-aldor-scope--domain-members domain env globals))))
+            (let* ((core (and tl-aldor-scope--domain-values
+                              (gethash domain
+                                       tl-aldor-scope--domain-values)))
+                   (defs (and core
+                              (tl-aldor-scope--collect-body-definitions
+                               core domain))))
+              (mapcar (lambda (entry)
+                        (let* ((name (tl-aldor-scope--entry-name entry))
+                               (src (tl-aldor-scope--entry-src entry))
+                               (type (tl-aldor-scope--entry-type entry))
+                               (impl (and defs
+                                          (cl-find name defs
+                                                   :key (lambda (d)
+                                                          (tl-aldor-scope--entry-name d)))))
+                               (use-src (or (and impl
+                                                 (tl-aldor-scope--entry-src impl))
+                                            src)))
+                          (tl-aldor-scope--entry
+                           name use-src type 'import domain domain
+                           resolved
+                           (or (tl-aldor-scope--entry-original entry)
+                               (tl-aldor-scope--canonical-syme
+                                name src type)))))
+                      (tl-aldor-scope--domain-members domain env globals)))))
          (entries (or (tl-aldor-scope--asy-entries domain)
                       source-entries)))
     (mapcar (lambda (entry)
               (let* ((type (tl-aldor-scope--subst-type
-                            (tl-aldor-scope--entry-type entry) subst)))
+                            (tl-aldor-scope--entry-type entry) subst))
+                     (lib (tl-aldor-scope--entry-lib entry))
+                     (original (or (tl-aldor-scope--entry-original entry)
+                                   (tl-aldor-scope--canonical-syme
+                                    (tl-aldor-scope--entry-name entry)
+                                    (tl-aldor-scope--entry-src entry)
+                                    (tl-aldor-scope--entry-type entry)
+                                    lib)))
+                     (owner (tl-aldor-scope--entry-exporter entry))
+                     (same-owner-p (eq owner
+                                       (tl-aldor-scope--domain-head-name
+                                        target))))
                 (tl-aldor-scope--entry
                  (tl-aldor-scope--entry-name entry)
                  (tl-aldor-scope--entry-src entry)
                  type
                  (tl-aldor-scope--entry-kind entry)
                  (tl-aldor-scope--entry-domain entry)
-                 (tl-aldor-scope--entry-exporter entry))))
+                 owner
+                 (if same-owner-p
+                     (or resolved
+                         (tl-aldor-scope--entry-exporter-type entry))
+                   (or (and owner (tl-abn-id owner))
+                       resolved
+                       (tl-aldor-scope--entry-exporter-type entry)))
+                 original
+                 lib)))
             entries)))
 
 (defun tl-aldor-scope--contains-node-p (tree node)
@@ -232,45 +591,100 @@ because already-annotated trees may share structure."
       (setcdr id (cons (cons 'syme syme) (cdr id)))))
   id)
 
+(defun tl-aldor-scope--set-syme-cell (syme key value)
+  "Set SYME's KEY annotation to VALUE, or remove the cell when VALUE is nil.
+Return the possibly extended SYME."
+  (let ((cell (assq key syme)))
+    (cond
+     ((and value cell) (setcdr cell value) syme)
+     (value (append syme (list (cons key value))))
+     (cell (delq cell syme))
+     (t syme))))
+
 (defun tl-aldor-scope--annotate (id entry)
   "Annotate Id ID with the syme described by ENTRY.
-ENTRY is (NAME SRCPOS TYPE KIND DOMAIN).  A syme that already carries a
-type is overwritten when ENTRY supplies one, because the selected
-overload is more precise than an earlier tentative lookup; other syme
-cells are preserved."
+ENTRY has the shape `tl-aldor-scope--entry' returns.  A syme that
+already carries a type is overwritten when ENTRY supplies one, because
+the selected overload is more precise than an earlier tentative lookup;
+other syme cells are preserved.  A use site also receives `exporter'
+and `original' links when the entry names an owning domain or a
+declaration, matching the reference ABN's syme graph."
   (when (tl-abn-node-p id 'Id)
-    (let* ((syme (or (tl-abn-id-syme id)
-                     (list (cons 'name (tl-abn-id-name id)))))
-           (type (and entry (tl-aldor-scope--entry-type entry)))
-           (type (and type
-                      (not (tl-aldor-scope--contains-node-p type id))
-                      type))
-           (src (and entry (tl-aldor-scope--entry-src entry)))
-           (domain (and entry (tl-aldor-scope--entry-exporter entry))))
+    (let* ((id-src (tl-abn-id-srcpos id))
+           (entry-src (and entry (tl-aldor-scope--entry-src entry)))
+           (definition-p (and entry entry-src id-src
+                              (equal entry-src id-src)))
+           (name (and entry (tl-aldor-scope--entry-name entry)))
+           (raw-type (and entry (tl-aldor-scope--entry-type entry)))
+           (kind (and entry (tl-aldor-scope--entry-kind entry)))
+           ;; A domain or category value's static type is the reference
+           ;; ABN's marker string rather than its inline with/add body.
+           (marker (cond
+                    ((and raw-type
+                          (memq kind '(def member))
+                          (or (tl-abn-node-p raw-type 'With)
+                              (tl-abn-node-p raw-type 'Add)
+                              (tl-abn-node-p raw-type 'Extend)))
+                     "-- Domain --")
+                    ((and raw-type
+                          (memq kind '(def member))
+                          (eq (tl-aldor-scope--type-head-name raw-type)
+                              'Category))
+                     "-- Category --")))
+           (type (or marker
+                     (and raw-type
+                          (not (tl-aldor-scope--contains-node-p
+                                raw-type id))
+                          raw-type)))
+           (src entry-src)
+           (domain (and entry (tl-aldor-scope--entry-exporter entry)))
+           (link-exporter
+            (and entry (not definition-p)
+                 (memq kind '(import prelude))
+                 (or (tl-aldor-scope--entry-exporter-type entry)
+                     (and (tl-aldor-scope--entry-domain entry)
+                          (tl-abn-id
+                           (tl-aldor-scope--entry-domain entry)))
+                     (and (tl-aldor-scope--entry-exporter entry)
+                          (tl-abn-id
+                           (tl-aldor-scope--entry-exporter entry))))))
+           (original
+            (and entry (not definition-p)
+                 (eq kind 'import)
+                 (or (tl-aldor-scope--entry-original entry)
+                     (and name
+                          (tl-aldor-scope--canonical-syme
+                           name entry-src type)))))
+           (syme
+            (cond
+             ((and definition-p original) original)
+             (definition-p
+              (or (and name src tl-aldor-scope--syme-cache
+                       (gethash (list name src)
+                                tl-aldor-scope--syme-cache))
+                  (list (cons 'name (tl-abn-id-name id)))))
+             (t (or (tl-abn-id-syme id)
+                    (list (cons 'name (tl-abn-id-name id))))))))
       (unless (assq 'name syme)
         (push (cons 'name (tl-abn-id-name id)) syme))
-      (let ((cell (assq 'srcpos syme)))
-        (cond
-         ((and src cell) (setcdr cell src))
-         (src (setq syme (append syme (list (cons 'srcpos src)))))
-         (cell (setq syme (delq cell syme)))))
+      (setq syme (tl-aldor-scope--set-syme-cell syme 'srcpos src))
       ;; The exporter cell describes the entry now selected; a stale
       ;; exporter from a tentative earlier annotation would misdirect
       ;; the lowerer to this file's definition instead of the import.
-      (let ((cell (assq 'domain syme)))
-        (cond
-         ((and domain type cell) (setcdr cell domain))
-         ((and domain type)
-          (setq syme (append syme (list (cons 'domain domain)))))
-         (cell (setq syme (delq cell syme)))))
-      (when entry
+      (setq syme (tl-aldor-scope--set-syme-cell
+                  syme 'domain
+                  (and domain type domain)))
+      (setq syme (tl-aldor-scope--set-syme-cell
+                  syme 'exporter link-exporter))
+      (setq syme (tl-aldor-scope--set-syme-cell
+                  syme 'original original))
+      (when (and entry (not (memq kind '(prelude self))) (null type))
         (unless (assq 'bound syme)
           (setq syme (append syme (list (cons 'bound t))))))
       (when type
-        (let ((cell (assq 'type syme)))
-          (if cell
-              (setcdr cell type)
-            (setq syme (append syme (list (cons 'type type)))))))
+        (setq syme (tl-aldor-scope--set-syme-cell syme 'type type)))
+      (when (and definition-p name src tl-aldor-scope--syme-cache)
+        (puthash (list name src) syme tl-aldor-scope--syme-cache))
       (tl-aldor-scope--put-syme id syme)))
   id)
 
@@ -398,7 +812,10 @@ value, so a bracket in return position sees the declared aggregate."
 (defun tl-aldor-scope--resolve-alias (type env globals)
   "Follow local type aliases in TYPE using ENV and GLOBALS.
 Only entries of kind `alias' are followed, so an ordinary domain
-name is not expanded into its inline `with'/`add' body."
+name is not expanded into its inline `with'/`add' body.  An alias
+whose canonical name is also a local variable can be shadowed in the
+name lookup; the type Id itself still carries the alias syme, so its
+attached type is followed as a fallback."
   (let ((n 0) done)
     (while (and (not done) (< n 8))
       (setq type (tl-aldor-scope--unwrap type))
@@ -411,7 +828,19 @@ name is not expanded into its inline `with'/`add' body."
                                     'alias))
                               (tl-aldor-scope--candidate-entries
                                name env globals))))
-                 (next (and entry (tl-aldor-scope--entry-type entry))))
+                 (syme (tl-abn-id-syme type))
+                 (attached (and syme (cdr (assq 'type syme))))
+                 ;; A type name such as `SFlo: Type' is annotated with
+                 ;; the kind `Type', not with an alias target; following
+                 ;; that attached type would lose the alias's meaning.
+                 (attached (and (consp attached)
+                                (not (eq (car attached) 'Nothing))
+                                (not (and (tl-abn-node-p attached 'Id)
+                                          (eq (tl-abn-id-name attached)
+                                              'Type)))
+                                attached))
+                 (next (or (and entry (tl-aldor-scope--entry-type entry))
+                           attached)))
             (if (and next (not (equal next type)))
                 (setq type next n (1+ n))
               (setq done t)))
@@ -440,13 +869,14 @@ name is not expanded into its inline `with'/`add' body."
   (let ((type (tl-aldor-scope--unwrap type)))
     (when (and (tl-abn-node-p type 'Apply)
                (eq (tl-aldor-scope--type-head-name type) 'Enumeration))
-      (let ((arg (nth 2 type)))
-        (cond
-         ((tl-abn-node-p arg 'Declare) (list arg))
-         ((tl-abn-node-p arg 'Comma)
-          (cl-remove-if-not (lambda (item)
-                              (tl-abn-node-p item 'Declare))
-                            (cdr arg))))))))
+      (cl-loop for arg in (cddr type)
+               append
+               (cond
+                ((tl-abn-node-p arg 'Declare) (list arg))
+                ((tl-abn-node-p arg 'Comma)
+                 (cl-remove-if-not (lambda (item)
+                                     (tl-abn-node-p item 'Declare))
+                                   (cdr arg))))))))
 
 (defun tl-aldor-scope--enum-literal-name (type)
   "Return the single enumerator name of Enumeration TYPE, or nil."
@@ -536,25 +966,38 @@ the overload parameter type and the constant `or'."
                      (t (cons 'Comma params)))))
     (tl-abn-node 'Apply (tl-abn-id '->) pnode result)))
 
-(defun tl-aldor-scope--subst-type (type subst)
-  "Return TYPE with names in SUBST replaced by their types."
+(defun tl-aldor-scope--subst-type (type subst &optional seen)
+  "Return TYPE with names in SUBST replaced by their types.
+Substitution is transitive and terminates on cyclic aliases by
+tracking the variable names already dereferenced in SEEN."
   (cond
    ((null type) nil)
    ((tl-abn-node-p type 'Id)
-    (or (cdr (assq (tl-abn-id-name type) subst)) type))
+    (let ((name (tl-abn-id-name type)))
+      (if (and name (not (memq name seen)))
+          (let ((cell (assq name subst)))
+            (if cell
+                (let ((value (cdr cell)))
+                  (if (and (tl-abn-node-p value 'Id)
+                           (eq (tl-abn-id-name value) name))
+                      type
+                    (tl-aldor-scope--subst-type
+                     value subst (cons name seen))))
+              type))
+        type)))
    ((tl-abn-node-p type 'Apply)
-    (let ((head (tl-aldor-scope--subst-type (nth 1 type) subst)))
+    (let ((head (tl-aldor-scope--subst-type (nth 1 type) subst seen)))
       (apply #'tl-abn-node 'Apply head
              (mapcar (lambda (arg)
-                       (tl-aldor-scope--subst-type arg subst))
+                       (tl-aldor-scope--subst-type arg subst seen))
                      (cddr type)))))
    ((tl-abn-node-p type 'Declare)
     (tl-abn-node 'Declare (nth 1 type)
-                 (tl-aldor-scope--subst-type (nth 2 type) subst)))
+                 (tl-aldor-scope--subst-type (nth 2 type) subst seen)))
    ((tl-abn-node-p type 'Comma)
     (cons 'Comma
           (mapcar (lambda (arg)
-                    (tl-aldor-scope--subst-type arg subst))
+                    (tl-aldor-scope--subst-type arg subst seen))
                   (cdr type))))
    (t type)))
 
@@ -565,35 +1008,181 @@ the overload parameter type and the constant `or'."
                 (gethash name tl-aldor-scope--domain-params))
            (tl-aldor-asy-domain-params name))))
 
-(defun tl-aldor-scope--unify-types (param actual entry subst)
-  "Record substitutions from PARAM to ACTUAL in SUBST.
-ENTRY supplies the exporting domain's parameter names.  The function
-returns the updated substitution alist; a missing ACTUAL contributes
-nothing."
-  (when (and param actual)
-    (let* ((ph (tl-aldor-scope--type-head-name param))
-           (ah (tl-aldor-scope--type-head-name actual))
-           (params (tl-aldor-scope--domain-params-for ph))
-           (pargs (tl-aldor-scope--type-args param))
-           (aargs (tl-aldor-scope--type-args actual)))
-      (when (and ph (member ph (tl-aldor-scope--entry-params entry)))
-        (setq subst (cons (cons ph actual) subst)))
-      (when (and ph ah (eq ph ah))
-        (cond
-         ((and params (null pargs) aargs)
-          (setq subst
-                (append
-                 (cl-loop for p in params
-                          for a in aargs
-                          collect (cons p a))
-                 subst)))
-         ((and pargs aargs)
-          (cl-loop for p in pargs
-                   for a in aargs
-                   do (setq subst
-                            (tl-aldor-scope--unify-types
-                             p a entry subst))))))))
-  subst)
+(defun tl-aldor-scope--type-variable-p (name entry)
+  "Return non-nil when symbol NAME is a type variable for ENTRY.
+A domain summary's parameter names are variables, and fresh inference
+variables have a leading `?'."
+  (and name
+       (or (let ((text (symbol-name name)))
+             (and (> (length text) 0) (eq (aref text 0) ??)))
+           (and entry
+                (member name (tl-aldor-scope--entry-params entry))))))
+
+(defun tl-aldor-scope--fresh-type-variable ()
+  "Return a fresh type-variable Id node."
+  (setq tl-aldor-scope--fresh-counter
+        (1+ tl-aldor-scope--fresh-counter))
+  (tl-abn-id (intern (format "?%d" tl-aldor-scope--fresh-counter))))
+
+(defconst tl-aldor-scope--instantiated-type-key
+  'tl-aldor-scope--instantiated-type
+  "Substitution key holding the freshly instantiated entry type.")
+
+(defconst tl-aldor-scope--instantiated-vars-key
+  'tl-aldor-scope--instantiated-vars
+  "Substitution key mapping fresh inference variables back to parameters.")
+
+(defun tl-aldor-scope--instantiate-entry-scheme (entry)
+  "Return (TYPE . BACKMAP) for ENTRY with fresh inference variables.
+TYPE is ENTRY's type with each domain type parameter replaced by a
+fresh type variable; BACKMAP maps the fresh variable names back to the
+original parameter names so an unsolved generic result keeps its
+written parameter.  Each use site gets independent variables."
+  (let* ((type (tl-aldor-scope--entry-type entry))
+         (params (tl-aldor-scope--entry-params entry))
+         (pairs nil))
+    (if (and type params)
+        (let ((subst nil))
+          (dolist (param params)
+            (let* ((fresh (tl-aldor-scope--fresh-type-variable))
+                   (fresh-name (tl-abn-id-name fresh)))
+              (push (cons fresh-name param) pairs)
+              (push (cons param fresh) subst)))
+          (cons (tl-aldor-scope--subst-type type (nreverse subst))
+                (nreverse pairs)))
+      (cons type nil))))
+
+(defun tl-aldor-scope--selected-type (entry subst)
+  "Return selected ENTRY's type after applying SUBST.
+The type is the freshly instantiated scheme recorded in SUBST when
+present, so variables introduced at this call site are substituted.
+Any still-unsolved instantiated variable is shown under its original
+written parameter name."
+  (let* ((instantiated
+          (cdr (assq tl-aldor-scope--instantiated-type-key subst)))
+         (backmap
+          (cdr (assq tl-aldor-scope--instantiated-vars-key subst)))
+         (type (tl-aldor-scope--subst-type
+                (or instantiated (tl-aldor-scope--entry-type entry))
+                subst)))
+    (if backmap
+        (cl-labels ((restore (node)
+                      (cond
+                       ((tl-abn-node-p node 'Id)
+                        (let ((cell (assq (tl-abn-id-name node) backmap)))
+                          (if cell (tl-abn-id (cdr cell)) node)))
+                       ((tl-abn-node-p node 'Apply)
+                        (apply #'tl-abn-node 'Apply
+                               (restore (nth 1 node))
+                               (mapcar #'restore (cddr node))))
+                       ((tl-abn-node-p node 'Declare)
+                        (tl-abn-node 'Declare (nth 1 node)
+                                     (restore (nth 2 node))))
+                       ((tl-abn-node-p node 'Comma)
+                        (cons 'Comma (mapcar #'restore (cdr node))))
+                       (t node))))
+          (restore type))
+      type)))
+
+(defun tl-aldor-scope--type-occurs-p (name type subst)
+  "Return non-nil when variable NAME occurs in TYPE under SUBST."
+  (cl-labels
+      ((occurs (ty vars)
+         (let ((ty (tl-aldor-scope--unwrap ty)))
+           (cond
+            ((null ty) nil)
+            ((tl-abn-node-p ty 'Id)
+             (let ((n (tl-abn-id-name ty)))
+               (cond
+                ((eq n name) t)
+                ((or (not n) (memq n vars)) nil)
+                (t
+                 (let ((cell (assq n subst)))
+                   (and cell
+                        (occurs (cdr cell) (cons n vars))))))))
+            ((tl-abn-node-p ty 'Apply)
+             (or (occurs (nth 1 ty) vars)
+                 (cl-some (lambda (arg) (occurs arg vars))
+                          (cddr ty))))
+            ((tl-abn-node-p ty 'Declare)
+             (occurs (nth 2 ty) vars))
+            ((tl-abn-node-p ty 'Comma)
+             (cl-some (lambda (arg) (occurs arg vars)) (cdr ty)))
+            (t nil)))))
+    (occurs type nil)))
+
+(defun tl-aldor-scope--unify-types (param actual entry subst &optional lenient)
+  "Unify type PARAM with type ACTUAL, extending SUBST.
+ENTRY supplies the exporting domain's type-parameter names.  The
+result is the updated substitution alist, or nil when the two types
+cannot be unified or a variable would occur inside its own solution.
+With LENIENT non-nil a mismatch between two distinct concrete types
+is ignored (for overload scoring, where a conversion may apply), but
+a conflict involving an already-bound variable still fails."
+  (let ((subst (copy-sequence subst)))
+    (cl-labels
+        ((bind-variable (name value)
+           (let ((cell (assq name subst)))
+             (if cell
+                 (let ((unified
+                        (tl-aldor-scope--unify-types
+                         (cdr cell) value entry subst t)))
+                   (if unified
+                       (progn (setq subst unified) t)
+                     (throw 'tl-unify-fail nil)))
+               (cond
+                ((and (tl-abn-node-p value 'Id)
+                      (eq (tl-abn-id-name value) name))
+                 t)
+                ((tl-aldor-scope--type-occurs-p name value subst)
+                 (throw 'tl-unify-fail nil))
+                (t
+                 (setq subst (cons (cons name value) subst))
+                 t)))))
+         (unify (a b)
+           (setq a (tl-aldor-scope--unwrap a)
+                 b (tl-aldor-scope--unwrap b))
+           (cond
+            ((and (null a) (null b)) t)
+            ((or (null a) (null b))
+             (if lenient nil (throw 'tl-unify-fail nil)))
+            ((and (tl-abn-node-p a 'Id)
+                  (tl-aldor-scope--type-variable-p
+                   (tl-abn-id-name a) entry))
+             (bind-variable (tl-abn-id-name a) b))
+            ((and (tl-abn-node-p b 'Id)
+                  (tl-aldor-scope--type-variable-p
+                   (tl-abn-id-name b) entry))
+             (bind-variable (tl-abn-id-name b) a))
+            ((and (tl-abn-node-p a 'Id) (tl-abn-node-p b 'Id))
+             (or (eq (tl-abn-id-name a) (tl-abn-id-name b))
+                 (if lenient nil (throw 'tl-unify-fail nil))))
+            ((and (tl-abn-node-p a 'Apply) (tl-abn-node-p b 'Apply))
+             (if (or (/= (length (cddr a)) (length (cddr b)))
+                     (not (unify (nth 1 a) (nth 1 b))))
+                 (if lenient nil (throw 'tl-unify-fail nil))
+               (let ((ok t))
+                 (cl-loop for x in (cddr a)
+                          for y in (cddr b)
+                          do (unless (unify x y) (setq ok nil)))
+                 (if ok t (if lenient nil (throw 'tl-unify-fail nil))))))
+            ((and (tl-abn-node-p a 'Comma) (tl-abn-node-p b 'Comma))
+             (if (/= (length (cdr a)) (length (cdr b)))
+                 (if lenient nil (throw 'tl-unify-fail nil))
+               (let ((ok t))
+                 (cl-loop for x in (cdr a)
+                          for y in (cdr b)
+                          do (unless (unify x y) (setq ok nil)))
+                 (if ok t (if lenient nil (throw 'tl-unify-fail nil))))))
+            ((and (tl-abn-node-p a 'Declare)
+                  (tl-abn-node-p b 'Declare))
+             (unify (nth 2 a) (nth 2 b)))
+            (t (if lenient nil (throw 'tl-unify-fail nil))))))
+      (catch 'tl-unify-fail
+        (let ((ok (unify param actual)))
+          (when (or ok (not lenient))
+            (unless ok (throw 'tl-unify-fail nil))
+            subst))))))
 
 (defun tl-aldor-scope--entry-params (entry)
   "Return the type parameter names of ENTRY's exporting domain."
@@ -625,16 +1214,69 @@ wrapper compares by its declared type."
                   always (tl-aldor-scope--type-equal-p x y))))
    (t (equal a b))))
 
+(defun tl-aldor-scope--type-mentions-variable-p (type entry)
+  "Return non-nil when TYPE mentions a variable parameter of ENTRY."
+  (setq type (tl-aldor-scope--unwrap type))
+  (cond
+   ((null type) nil)
+   ((tl-abn-node-p type 'Id)
+    (tl-aldor-scope--type-variable-p (tl-abn-id-name type) entry))
+   ((tl-abn-node-p type 'Apply)
+    (or (tl-aldor-scope--type-mentions-variable-p (nth 1 type) entry)
+        (cl-some (lambda (arg)
+                   (tl-aldor-scope--type-mentions-variable-p arg entry))
+                 (cddr type))))
+   ((tl-abn-node-p type 'Declare)
+    (tl-aldor-scope--type-mentions-variable-p (nth 2 type) entry))
+   ((tl-abn-node-p type 'Comma)
+    (cl-some (lambda (arg)
+               (tl-aldor-scope--type-mentions-variable-p arg entry))
+             (cdr type)))
+   (t nil)))
+
+(defun tl-aldor-scope--bind-domain-params (actual entry subst)
+  "Bind ENTRY's instantiated type parameters from applied domain ACTUAL.
+An archive export writes the bare exporting domain as its receiver type,
+so matching it against an applied instance such as `FnLStream Token'
+must still solve the entry's type variable `T' to `Token'.
+Return the extended SUBST, or the symbol `tl-aldor-scope--match-fail'
+when the domain parameters contradict SUBST."
+  (if (and (tl-abn-node-p actual 'Apply)
+           (let ((head (nth 1 actual)))
+             (and (tl-abn-node-p head 'Id)
+                  (eq (tl-aldor-id-name-safe head)
+                      (tl-aldor-scope--type-head-name actual)))))
+      (let* ((backmap
+              (cdr (assq tl-aldor-scope--instantiated-vars-key subst)))
+             (params (tl-aldor-scope--entry-params entry))
+             (args (cddr actual)))
+        (if (and backmap params (= (length args) (length params)))
+            (let ((work subst)
+                  (ok t))
+              (cl-loop for param in params
+                       for arg in args
+                       for fresh = (car (rassq param backmap))
+                       do (when fresh
+                            (let ((unified
+                                   (tl-aldor-scope--unify-types
+                                    (tl-abn-id fresh) arg nil work)))
+                              (if unified
+                                  (setq work unified)
+                                (setq ok nil)))))
+              (if ok work 'tl-aldor-scope--match-fail))
+          subst))
+    subst))
+
 (defun tl-aldor-scope--match-score (param actual entry subst)
   "Return (SCORE . SUBST) matching PARAM to ACTUAL for ENTRY.
-A type parameter is a wildcard; `%' names ENTRY's own domain and does
-not match another domain's value, so an imported overload on the
-actual type can beat a same-named local method.  Other non-matching
-actual types are still compatible at a low score so a conversion such
-as Boolean-to-DoubleFloat can reach its overload.  SUBST is extended
-with the bindings this match induces.  Matching is recursive, so
-`Cross((T,R) -> R, R)' and `Cross((R,T) -> R, R)' do not tie for the
-same actual argument."
+A type parameter is a variable solved by unification; `%' names
+ENTRY's own domain and does not match another domain's value, so an
+imported overload on the actual type can beat a same-named local
+method.  Other non-matching concrete types are still compatible at a
+low score so a conversion such as Boolean-to-DoubleFloat can reach its
+overload.  SUBST is extended with the bindings this match induces.
+Matching is recursive, so `Cross((T,R) -> R, R)' and
+`Cross((R,T) -> R, R)' do not tie for the same actual argument."
   (catch 'tl-aldor-scope--match-fail
     (let* ((param (tl-aldor-scope--unwrap param))
            (actual (tl-aldor-scope--unwrap actual))
@@ -643,8 +1285,7 @@ same actual argument."
            (ph (tl-aldor-scope--type-head-name param))
            (ah (tl-aldor-scope--type-head-name actual))
            (domain (or (tl-aldor-scope--entry-domain entry)
-                       tl-aldor-scope--self-domain))
-           (params (tl-aldor-scope--entry-params entry)))
+                       tl-aldor-scope--self-domain)))
       (cl-flet ((submatch (p a subst)
                   (let ((matched (tl-aldor-scope--match-score
                                   p a entry subst)))
@@ -668,23 +1309,26 @@ same actual argument."
          ((and (tl-abn-node-p param 'Comma)
                (= (length (cdr param)) 1))
           (submatch (nth 1 param) actual subst))
-         ((and ph (member ph params))
-          (let ((cell (assq ph subst)))
-            (cond
-             (cell
-              (cons (if (tl-aldor-scope--type-equal-p (cdr cell) actual)
-                        2 0)
-                    subst))
-             ((and (tl-abn-node-p param 'Id)
-                   (tl-abn-node-p actual 'Id)
-                   (eq (tl-abn-id-name param) (tl-abn-id-name actual)))
-              (cons 2 (tl-aldor-scope--unify-types param actual entry subst)))
-             (t
-              (cons 1 (tl-aldor-scope--unify-types
-                       param actual entry subst))))))
+         ((and (tl-abn-node-p param 'Id)
+               (tl-aldor-scope--type-variable-p
+                (tl-abn-id-name param) entry))
+          (let ((unified (tl-aldor-scope--unify-types
+                          param actual nil subst)))
+            (unless unified
+              (throw 'tl-aldor-scope--match-fail nil))
+            (cons (if (and (tl-abn-node-p param 'Id)
+                           (tl-abn-node-p actual 'Id)
+                           (eq (tl-abn-id-name param)
+                               (tl-abn-id-name actual)))
+                      2 1)
+                  unified)))
          (param-pct
           (if (and domain (or (eq ah domain) (eq ah '%)))
-              (cons 3 subst)
+              (let ((bound (tl-aldor-scope--bind-domain-params
+                            actual entry subst)))
+                (when (eq bound 'tl-aldor-scope--match-fail)
+                  (throw 'tl-aldor-scope--match-fail nil))
+                (cons 3 bound))
             (throw 'tl-aldor-scope--match-fail nil)))
          ((and (eq ah domain) (eq ph domain)
                (tl-abn-node-p param 'Id)
@@ -695,7 +1339,19 @@ same actual argument."
           (cons 3 subst))
          ((eq ph 'Type) (cons 1 subst))
          ((and ph ah (eq ph ah))
-          (let* ((pargs (tl-aldor-scope--type-args param))
+          (let* ((bind-domain
+                  (and (tl-abn-node-p param 'Id)
+                       (tl-abn-node-p actual 'Apply)))
+                 (domain-bound (and bind-domain
+                                    (tl-aldor-scope--bind-domain-params
+                                     actual entry subst)))
+                 (subst (if bind-domain
+                            (if (eq domain-bound
+                                    'tl-aldor-scope--match-fail)
+                                (throw 'tl-aldor-scope--match-fail nil)
+                              domain-bound)
+                          subst))
+                 (pargs (tl-aldor-scope--type-args param))
                  (aargs (tl-aldor-scope--type-args actual))
                  (pl (and (eq ph 'Enumeration)
                           (tl-aldor-scope--enum-literal-name param)))
@@ -703,9 +1359,10 @@ same actual argument."
                           (tl-aldor-scope--enum-literal-name actual))))
             (if (and pl al)
                 (cons (if (eq pl al) 4 0) subst)
-              (let ((subst (tl-aldor-scope--unify-types
-                            param actual entry subst))
-                    (score (+ 3 (if (and pargs aargs) 1 0))))
+              (let* ((unified (tl-aldor-scope--unify-types
+                               param actual nil subst t))
+                     (subst (or unified subst))
+                     (score (+ 3 (if (and pargs aargs) 1 0))))
                 (if (and pargs aargs (= (length pargs) (length aargs)))
                     (progn
                       (cl-loop for p in pargs
@@ -719,15 +1376,24 @@ same actual argument."
 
 (defun tl-aldor-scope--candidate-score (entry arg-types expected)
   "Return (SCORE . SUBST) for ENTRY applied to ARG-TYPES, or nil.
-EXPECTED, when present, is the result type the caller expects."
-  (let* ((chain (tl-aldor-scope--arrow-chain
-                 (tl-aldor-scope--entry-type entry)))
+EXPECTED, when present, is the result type the caller expects.  The
+entry's polymorphic type is instantiated with fresh inference variables
+for this call, arguments are unified left to right, and the result is
+unified with EXPECTED so a later result type can determine parameter
+types (bidirectional inference)."
+  (let* ((scheme (tl-aldor-scope--instantiate-entry-scheme entry))
+         (instantiated (car scheme))
+         (backmap (cdr scheme))
+         (chain (tl-aldor-scope--arrow-chain instantiated))
          (params (car chain))
          (result (cdr chain))
          (n (length arg-types)))
     (when (and chain (<= n (length params)))
       (catch 'tl-aldor-scope--match-fail
-        (let ((subst nil)
+        (let ((subst (list (cons tl-aldor-scope--instantiated-type-key
+                                 instantiated)
+                           (cons tl-aldor-scope--instantiated-vars-key
+                                 backmap)))
               (score (if (= n (length params)) 1 0)))
           (cl-loop for param in params
                    for actual in arg-types
@@ -737,6 +1403,14 @@ EXPECTED, when present, is the result type the caller expects."
                           (throw 'tl-aldor-scope--match-fail nil))
                         (setq score (+ score (car matched))
                               subst (cdr matched))))
+          ;; Unify the (partially instantiated) result with the expected
+          ;; type.  A concrete conflict is only a score penalty, never a
+          ;; hard overload failure, because a conversion may apply.
+          (let ((unified (and expected result
+                              (tl-aldor-scope--unify-types
+                               result expected nil subst t))))
+            (when unified
+              (setq subst unified)))
           (let* ((expected-head (and expected
                                      (tl-aldor-scope--type-head-name expected)))
                  (result-head (tl-aldor-scope--type-head-name
@@ -785,30 +1459,55 @@ the innermost binding."
               entries))
         (car entries))))
 
+(defvar tl-aldor-scope--entry-cache nil
+  "Cache from environment/global lists to name-indexed entry tables.")
+
+(defun tl-aldor-scope--index-entries (entries)
+  "Return an eq hash table mapping names to their ENTRIES in order."
+  (let ((table (make-hash-table :test #'eq)))
+    (dolist (entry entries)
+      (when (and (consp entry) (car entry))
+        (puthash (car entry)
+                 (cons entry (gethash (car entry) table))
+                 table)))
+    (maphash (lambda (name list)
+               (puthash name (nreverse list) table))
+             table)
+    table))
+
+(defun tl-aldor-scope--cached-tables (env globals)
+  "Return the name tables for ENV and GLOBALS, building them once."
+  (let ((cache (or tl-aldor-scope--entry-cache
+                   (setq tl-aldor-scope--entry-cache
+                         (make-hash-table :test #'eq)))))
+    (let* ((by-globals (or (gethash env cache)
+                           (let ((h (make-hash-table :test #'eq)))
+                             (puthash env h cache)
+                             h)))
+           (pair (gethash globals by-globals)))
+      (or pair
+          (let ((built (cons (tl-aldor-scope--index-entries env)
+                             (tl-aldor-scope--index-entries globals))))
+            (puthash globals built by-globals)
+            built)))))
+
 (defun tl-aldor-scope--candidate-entries (name env globals)
   "Return all entries named NAME visible through ENV and GLOBALS.
 A local value or parameter shadows older declarations; overloaded
 imports and definitions stay together for scoring."
   (when name
-    (let* ((local (cl-remove-if-not
-                   (lambda (entry)
-                     (eq (tl-aldor-scope--entry-name entry) name))
-                   env))
+    (let* ((tables (tl-aldor-scope--cached-tables env globals))
+           (local (gethash name (car tables)))
            (values (cl-remove-if-not
                     (lambda (entry)
-                      (memq (tl-aldor-scope--entry-kind entry)
-                            '(value param)))
+                      (memq (car (nthcdr 3 entry)) '(value param)))
                     local)))
       (if values
           ;; A bound variable or parameter shadows every same-named
           ;; import/definition: `str(i)' indexes the variable, it does
           ;; not dispatch to an imported function `str'.
           values
-        (append local
-                (cl-remove-if-not
-                 (lambda (entry)
-                   (eq (tl-aldor-scope--entry-name entry) name))
-                 globals))))))
+        (append local (gethash name (cdr tables)))))))
 
 (defun tl-aldor-scope--name-type (name env globals &optional expected)
   "Return the type bound to NAME in ENV or GLOBALS, or nil.
@@ -837,6 +1536,41 @@ ABN is unused but mirrors the lowering helper's shape."
                                     (tl-aldor-scope--id-name (nth 1 d)))))))
     (and decl (nth 2 decl))))
 
+(defun tl-aldor-scope--projection-field-type (type field env globals)
+  "Return the type of FIELD projected from aggregate TYPE, or nil.
+TYPE is resolved through local aliases in ENV and GLOBALS.  A Record or
+Union select uses the declared field name; a `Cross', tuple or
+array/list selector uses the numeric field name."
+  (let* ((ty (tl-aldor-scope--resolve-alias
+              (or type (tl-abn-node 'Nothing)) env globals))
+         (head (tl-aldor-scope--type-head-name ty))
+         (numeric (and field
+                       (string-match-p "\\`[0-9]+\\'" (symbol-name field))))
+         (index (and numeric (string-to-number (symbol-name field)))))
+    (cond
+     ((null field) nil)
+     ((and (memq head '(Record Union))
+           (tl-abn-node-p ty 'Apply))
+      (tl-aldor-scope--field-type nil ty field))
+     ((and (memq head '(Cross Tuple))
+           (tl-abn-node-p ty 'Apply)
+           numeric)
+      (let ((arg (nth (+ 2 index) ty)))
+        (and arg (if (tl-abn-node-p arg 'Declare) (nth 2 arg) arg))))
+     ((and (tl-abn-node-p ty 'Comma) numeric)
+      (let ((arg (nth (1+ index) ty)))
+        (and arg (if (tl-abn-node-p arg 'Declare) (nth 2 arg) arg))))
+     ((and (memq head '(List Generator))
+           (tl-abn-node-p ty 'Apply)
+           numeric)
+      (nth 2 ty))
+     ((and (memq head '(PrimitiveArray PackedPrimitiveArray ArrayType
+                         Array Vector String))
+           (tl-abn-node-p ty 'Apply)
+           numeric)
+      (nth 2 ty))
+     (t nil))))
+
 (defun tl-aldor-scope--lambda-type (lambda body-type)
   "Return the arrow type of LAMBDA, using BODY-TYPE when it has none."
   (let ((params (nth 1 lambda))
@@ -848,14 +1582,64 @@ ABN is unused but mirrors the lowering helper's shape."
 
 (defun tl-aldor-scope--binding (decl &optional kind domain)
   "Return an entry for a Declare DECL, or nil.
-KIND labels the entry and DOMAIN names its owner."
+KIND labels the entry and DOMAIN names its owner.  A present `(name)'
+cell whose value is nil denotes Aldor's nil declaration and is kept."
   (when (tl-abn-node-p decl 'Declare)
     (let ((id (nth 1 decl)))
       (when (tl-abn-node-p id 'Id)
-        (let ((name (tl-abn-id-name id)))
-          (and name
-               (tl-aldor-scope--entry name (tl-abn-id-srcpos id)
-                                      (nth 2 decl) kind domain)))))))
+        (let ((cell (tl-abn-id-name-cell id)))
+          (when cell
+            (tl-aldor-scope--entry (cdr cell) (tl-abn-id-srcpos id)
+                                   (nth 2 decl) kind domain)))))))
+
+(defun tl-aldor-scope--declaration-targets (decl)
+  "Return the Id targets declared by DECL, unwrapping a `Comma'."
+  (when (tl-abn-node-p decl 'Declare)
+    (let ((lhs (nth 1 decl)))
+      (cond
+       ((tl-abn-node-p lhs 'Comma)
+        (delq nil
+              (mapcar (lambda (item)
+                        (cond
+                         ((tl-abn-node-p item 'Declare) (nth 1 item))
+                         ((tl-abn-node-p item 'Id) item)
+                         (t nil)))
+                      (cdr lhs))))
+       ((tl-abn-node-p lhs 'Id) (list lhs))
+       (t nil)))))
+
+(defun tl-aldor-scope--declaration-entries (decl &optional kind domain
+                                                     exporter exporter-type)
+  "Return entries for every identifier declared by DECL.
+DECL is a `Declare' whose left side is either one Id or a `Comma' list
+of names sharing a type, as in `default cons1, cons2: %'.  KIND labels
+each entry, DOMAIN names its owner, and EXPORTER/EXPORTER-TYPE name the
+concrete exporting domain instance."
+  (when (tl-abn-node-p decl 'Declare)
+    (let ((lhs (nth 1 decl))
+          (type (nth 2 decl))
+          (out nil))
+      (cond
+       ((tl-abn-node-p lhs 'Id)
+        (let ((cell (tl-abn-id-name-cell lhs)))
+          (when cell
+            (push (tl-aldor-scope--entry
+                   (cdr cell) (tl-abn-id-srcpos lhs)
+                   type kind domain exporter exporter-type)
+                  out))))
+       ((tl-abn-node-p lhs 'Comma)
+        (dolist (item (cdr lhs))
+          (let ((entry (if (tl-abn-node-p item 'Declare)
+                           (car (tl-aldor-scope--declaration-entries
+                                 item kind domain exporter exporter-type))
+                         (let ((cell (and (tl-abn-node-p item 'Id)
+                                          (tl-abn-id-name-cell item))))
+                           (and cell
+                                (tl-aldor-scope--entry
+                                 (cdr cell) (tl-abn-id-srcpos item)
+                                 type kind domain exporter exporter-type))))))
+            (when entry (push entry out))))))
+      (nreverse out))))
 
 (defun tl-aldor-scope--declares (node)
   "Return the Declare nodes in NODE, flattening the wrappers they use.
@@ -890,9 +1674,9 @@ left side is a bare Id; its value expression is the aliased type."
   (let ((decl (nth 1 node)))
     (cond
      ((tl-abn-node-p decl 'Id)
-      (let ((name (tl-abn-id-name decl)))
-        (and name
-             (tl-aldor-scope--entry name (tl-abn-id-srcpos decl)
+      (let ((cell (tl-abn-id-name-cell decl)))
+        (and cell
+             (tl-aldor-scope--entry (cdr cell) (tl-abn-id-srcpos decl)
                                     (nth 2 node) 'alias domain))))
      (t (tl-aldor-scope--binding decl (or kind 'def) domain)))))
 
@@ -1008,19 +1792,143 @@ declared parameter types directly.  Returns DECL."
     (nreverse out)))
 
 (defun tl-aldor-scope--walk-type (type globals &optional local)
-  "Annotate the Ids inside type expression TYPE from GLOBALS or LOCAL."
+  "Annotate the Ids inside type expression TYPE from GLOBALS or LOCAL.
+An arrow/`+->' type scopes its parameter declarations over the
+remaining parameters and the result type; a `With' block scopes its
+own declarations over its base and body.  Unbound names are recorded
+in `tl-aldor-scope--unresolved' with their source position."
   (cond
    ((not (consp type)) type)
    ((eq (car type) 'Id)
     (let* ((name (tl-aldor-id-name-safe type))
-           (entries (tl-aldor-scope--candidate-entries name local globals)))
-      (when entries
-        (tl-aldor-scope--annotate type (car entries)))))
+           (entries (and name
+                         (tl-aldor-scope--candidate-entries
+                          name local globals))))
+      (cond
+       ((eq name '%)
+        (tl-aldor-scope--annotate
+         type (tl-aldor-scope--entry
+               '% nil "-- Domain --" 'self)))
+       (entries
+        (tl-aldor-scope--annotate type (car entries)))
+       ((and name (not (memq name '(bracket case union))))
+        (tl-aldor-scope--record-unresolved
+         name (tl-abn-id-srcpos type))))))
    ((eq (car type) 'Declare)
     (tl-aldor-scope--resolve-param-decl type)
-    (tl-aldor-scope--annotate (nth 1 type)
-                              (tl-aldor-scope--binding type))
-    (tl-aldor-scope--walk-type (nth 2 type) globals local))
+    (tl-aldor-scope--walk-type (nth 2 type) globals local)
+    (let* ((entry (tl-aldor-scope--binding type))
+           (entries (or (and entry (list entry))
+                        (tl-aldor-scope--declaration-entries type))))
+      (dolist (target (tl-aldor-scope--declaration-targets type))
+        (let* ((name (tl-aldor-id-name-safe target))
+               (src (tl-abn-id-srcpos target))
+               (selected
+                (or (cl-find-if
+                     (lambda (candidate)
+                       (and (equal (tl-aldor-scope--entry-src candidate) src)
+                            (eq (tl-aldor-scope--entry-name candidate) name)))
+                     entries)
+                    (and name
+                         (cl-find-if
+                          (lambda (candidate)
+                            (and (equal (tl-aldor-scope--entry-src candidate)
+                                        src)
+                                 (eq (tl-aldor-scope--entry-name candidate)
+                                     name)))
+                          (tl-aldor-scope--candidate-entries
+                           name local globals))))))
+          (tl-aldor-scope--annotate
+           target
+           (or selected
+               (and (tl-abn-id-name-cell target)
+                    (tl-aldor-scope--entry
+                     name src (nth 2 type) 'value
+                     tl-aldor-scope--self-domain)))))))
+    type)
+   ((eq (car type) 'With)
+    (let* ((within (nth 2 type))
+           (decls (tl-aldor-scope--declares within))
+           (entries
+            (apply #'append
+                   (mapcar (lambda (decl)
+                             (tl-aldor-scope--declaration-entries
+                              decl 'member tl-aldor-scope--self-domain))
+                           decls)))
+           (local (append entries local)))
+      (tl-aldor-scope--walk-type (nth 1 type) globals local)
+      (dolist (decl decls)
+        (tl-aldor-scope--walk-type decl globals local))
+      ;; Category bodies may carry a `Default' implementation block inside
+      ;; the `with' half; its method bodies are ordinary expressions.
+      (cl-labels ((extra (n)
+                    (cond
+                     ((not (consp n)) nil)
+                     ((tl-abn-node-p n 'Declare) nil)
+                     ((tl-abn-node-p n 'Sequence)
+                      (dolist (child (cdr n)) (extra child)))
+                     (t (tl-aldor-scope--walk n local globals)))))
+        (extra within))))
+   ((and (tl-abn-node-p type 'Apply)
+         (let ((head (nth 1 type)))
+           (and (tl-abn-node-p head 'Id)
+                (memq (tl-abn-id-name head) '(-> ->*)))))
+    (let ((local local))
+      (tl-aldor-scope--walk-type (nth 1 type) globals local)
+      (let* ((params-node (nth 2 type))
+             (items (cond
+                     ((tl-abn-node-p params-node 'Comma) (cdr params-node))
+                     ((tl-abn-node-p params-node 'Nothing) nil)
+                     (t (list params-node))))
+             (result (car (last (cdr type)))))
+        (dolist (param items)
+          (if (tl-abn-node-p param 'Declare)
+              (progn
+                (tl-aldor-scope--resolve-param-decl param)
+                (tl-aldor-scope--walk-type (nth 2 param) globals local)
+                (let ((entry (tl-aldor-scope--binding
+                              param 'param tl-aldor-scope--self-domain)))
+                  (when entry
+                    (tl-aldor-scope--annotate (nth 1 param) entry)
+                    (push entry local))))
+            (tl-aldor-scope--walk-type param globals local)))
+        (when result
+          (tl-aldor-scope--walk-type result globals local)))))
+   ((eq (car type) 'Apply)
+    (if (and (tl-abn-node-p (nth 1 type) 'Id)
+             (eq (tl-aldor-id-name-safe (nth 1 type)) 'Enumeration)
+             (= (length type) 3)
+             (tl-abn-node-p (nth 2 type) 'Id)
+             (let ((name (tl-aldor-id-name-safe (nth 2 type))))
+               (and name
+                    (not (tl-aldor-scope--candidate-entries
+                          name local globals)))))
+        ;; The reference reader parses a bare argument to `Enumeration'
+        ;; as an implicit type parameter declaration `(Declare x Type)',
+        ;; so `Enumeration(x)' binds x rather than reporting it as an
+        ;; unresolved type name.
+        (let* ((head (nth 1 type))
+               (arg (nth 2 type))
+               (name (tl-aldor-id-name-safe arg))
+               (type-entry (car (tl-aldor-scope--candidate-entries
+                                 'Type local globals)))
+               (ty (tl-abn-id 'Type))
+               (entry (tl-aldor-scope--entry
+                       name (tl-abn-id-srcpos arg) ty 'param
+                       tl-aldor-scope--self-domain)))
+          (when type-entry
+            (tl-aldor-scope--annotate ty type-entry))
+          (tl-aldor-scope--walk-type head globals local)
+          (tl-aldor-scope--annotate arg entry)
+          (tl-aldor-scope--note-type arg ty))
+      (tl-aldor-scope--walk-type (nth 1 type) globals local)
+      (mapc (lambda (child)
+              (tl-aldor-scope--walk-type child globals local))
+            (cddr type))))
+   ((eq (car type) 'Comma)
+    (mapc (lambda (child)
+            (tl-aldor-scope--walk-type child globals local))
+          (cdr type)))
    ((not (listp (cdr type))) type)
    (t
     (mapc (lambda (child)
@@ -1066,6 +1974,33 @@ definitions stay local to that method."
              (dolist (child (cdr n)) (walk child)))
             ((eq (car n) 'Local)
              (walk (nth 1 n)))
+            ((eq (car n) 'Assign)
+             (let ((lhs (nth 1 n)))
+               (cond
+                ((tl-abn-node-p lhs 'Id)
+                 (let ((name (tl-abn-id-name lhs)))
+                   (when name
+                     (push (tl-aldor-scope--entry
+                            name (tl-abn-id-srcpos lhs) nil 'member domain)
+                           out))))
+                ((tl-abn-node-p lhs 'Declare)
+                 (let ((name (tl-aldor-id-name-safe (nth 1 lhs))))
+                   (when name
+                     (push (tl-aldor-scope--entry
+                            name (tl-abn-id-srcpos (nth 1 lhs))
+                            (nth 2 lhs) 'member domain)
+                           out))))
+                ((tl-abn-node-p lhs 'Comma)
+                 (dolist (target (cdr lhs))
+                   (let* ((decl-p (tl-abn-node-p target 'Declare))
+                          (id (if decl-p (nth 1 target) target))
+                          (name (tl-aldor-id-name-safe id)))
+                     (when name
+                       (push (tl-aldor-scope--entry
+                              name (tl-abn-id-srcpos id)
+                              (and decl-p (nth 2 target))
+                              'member domain)
+                             out))))))))
             ((eq (car n) 'Exit)
              (walk (nth 2 n)))
             ((eq (car n) 'If)
@@ -1076,11 +2011,29 @@ definitions stay local to that method."
                            n 'member domain)))
                (when entry (push entry out))))
             ((eq (car n) 'Declare)
-             (let ((entry (tl-aldor-scope--binding
-                           n 'value domain)))
-               (when entry (push entry out))))
+             (dolist (entry (tl-aldor-scope--declaration-entries
+                             n 'value domain))
+               (push entry out)))
             ((memq (car n) '(Import ForeignImport Builtin Export Inline))
              nil))))
+      (walk node))
+    (nreverse out)))
+
+(defun tl-aldor-scope--sequence-imports (node)
+  "Return the Import nodes visible anywhere in sequence NODE.
+Imports are block-scoped in Aldor: an `import from D' in a block is
+visible to statements both before and after the import declaration."
+  (let (out)
+    (cl-labels
+        ((walk (n)
+           (when (consp n)
+             (cond
+              ((memq (car n) '(Import ForeignImport Builtin))
+               (push n out))
+              ((eq (car n) 'Sequence)
+               (dolist (child (cdr n)) (walk child)))
+              ((memq (car n) '(Local Exit))
+               (walk (nth 1 n)))))))
       (walk node))
     (nreverse out)))
 
@@ -1105,12 +2058,15 @@ definitions stay local to that method."
       (walk node))
     (nreverse out)))
 
-(defun tl-aldor-scope--category-members (value)
+(defun tl-aldor-scope--category-members (value &optional domain exporter-type)
   "Return member entries declared by category or domain VALUE.
 The value is the `With'/`Add' body of a definition; its base
-categories are followed through `tl-aldor-scope--domain-values'."
+categories are followed through `tl-aldor-scope--domain-values'.
+DOMAIN names the owner of declarations in VALUE and EXPORTER-TYPE is
+the applied domain type whose instance they belong to."
   (let ((out nil)
-        (seen (make-hash-table :test #'eq)))
+        (seen (make-hash-table :test #'eq))
+        (owner (or domain tl-aldor-scope--self-domain)))
     (cl-labels
         ((walk (node)
            (let ((node (tl-aldor-scope--type-core node)))
@@ -1135,9 +2091,9 @@ categories are followed through `tl-aldor-scope--domain-values'."
               ((eq (car node) 'With)
                (puthash node t seen)
                (dolist (decl (tl-aldor-scope--declares (nth 2 node)))
-                 (let ((entry (tl-aldor-scope--binding
-                               decl 'member tl-aldor-scope--self-domain)))
-                   (when entry (push entry out))))
+                 (dolist (entry (tl-aldor-scope--declaration-entries
+                                 decl 'member owner owner exporter-type))
+                   (push entry out)))
                (walk (nth 1 node)))
               ((eq (car node) 'Join)
                (puthash node t seen)
@@ -1159,24 +2115,27 @@ categories are followed through `tl-aldor-scope--domain-values'."
       (walk value))
     (nreverse out)))
 
-(defun tl-aldor-scope--type-members (type)
-  "Return member entries named by the written domain TYPE."
-  (let ((type (tl-aldor-scope--unwrap type))
-        out)
+(defun tl-aldor-scope--type-members (type &optional domain exporter-type)
+  "Return member entries named by the written domain TYPE.
+DOMAIN and EXPORTER-TYPE describe the owning domain instance."
+  (let* ((type (tl-aldor-scope--unwrap type))
+         (owner (or domain tl-aldor-scope--self-domain))
+         out)
     (when (tl-aldor-scope--arrow-p type)
       (setq type (tl-aldor-scope--unwrap (nth 3 type))))
     (cond
      ((tl-abn-node-p type 'With)
       (dolist (decl (tl-aldor-scope--declares (nth 2 type)))
-        (let ((entry (tl-aldor-scope--binding
-                      decl 'member tl-aldor-scope--self-domain)))
-          (when entry (push entry out))))
+        (dolist (entry (tl-aldor-scope--declaration-entries
+                        decl 'member owner owner exporter-type))
+          (push entry out)))
       (let ((head (tl-aldor-scope--domain-head-name (nth 1 type))))
         (when head
           (let ((value (and tl-aldor-scope--domain-values
                             (gethash head tl-aldor-scope--domain-values))))
             (when value
-              (setq out (append (tl-aldor-scope--category-members value)
+              (setq out (append (tl-aldor-scope--category-members
+                                 value owner exporter-type)
                                 out)))))))
      ((tl-abn-node-p type 'Apply)
       (let ((head (tl-aldor-scope--domain-head-name type)))
@@ -1184,32 +2143,158 @@ categories are followed through `tl-aldor-scope--domain-values'."
           (let ((value (and tl-aldor-scope--domain-values
                             (gethash head tl-aldor-scope--domain-values))))
             (when value
-              (setq out (append (tl-aldor-scope--category-members value)
+              (setq out (append (tl-aldor-scope--category-members
+                                 value owner exporter-type)
                                 out))))))))
     out))
 
-(defun tl-aldor-scope--domain-members (name env globals)
-  "Return operations visible inside a body of domain NAME under ENV and GLOBALS."
+(defun tl-aldor-scope--domain-members (name env globals &optional exporter-type)
+  "Return operations visible inside a body of domain NAME under ENV and GLOBALS.
+EXPORTER-TYPE, when non-nil, is the applied domain instance whose
+declared members are being looked up."
   (let (out)
     (when name
       (setq out (append (tl-aldor-scope--asy-entries name) out))
       (let ((value (and tl-aldor-scope--domain-values
                         (gethash name tl-aldor-scope--domain-values))))
         (when value
-          (setq out (append (tl-aldor-scope--category-members value)
+          (setq out (append (tl-aldor-scope--category-members
+                             value name exporter-type)
                             out))))
       (dolist (entry (tl-aldor-scope--candidate-entries name env globals))
         (when (memq (tl-aldor-scope--entry-kind entry) '(def alias))
           (setq out (append (tl-aldor-scope--type-members
-                             (tl-aldor-scope--entry-type entry))
+                             (tl-aldor-scope--entry-type entry)
+                             name exporter-type)
                             out)))))
     out))
+
+(defun tl-aldor-scope--domain-member-entries (domain env globals)
+  "Return DOMAIN's member entries instantiated for DOMAIN's applied type.
+DOMAIN is an applied domain type such as `D(Integer)' or a bare
+domain name; its type parameters and self type `%' are substituted
+against ENV and GLOBALS so the members have the monomorphic types of
+that instance."
+  (let* ((resolved (tl-aldor-scope--resolve-type-instance
+                    domain env globals))
+         (name (tl-aldor-scope--domain-head-name resolved))
+         (params (and name (tl-aldor-scope--domain-params-for name)))
+         (args (tl-aldor-scope--type-args resolved))
+         (subst (append
+                 (cl-loop for param in params
+                          for arg in args
+                          collect (cons param arg))
+                 (and resolved
+                      (list (cons '% resolved)
+                            (cons name resolved)))))
+         (members (and name
+                       (tl-aldor-scope--domain-members
+                        name env globals resolved))))
+    (mapcar
+     (lambda (entry)
+       (let* ((member-name (tl-aldor-scope--entry-name entry))
+              (type (tl-aldor-scope--subst-type
+                     (tl-aldor-scope--entry-type entry) subst))
+              (src (tl-aldor-scope--entry-src entry))
+              (original (or (tl-aldor-scope--entry-original entry)
+                            (and member-name
+                                 (tl-aldor-scope--canonical-syme
+                                  member-name src
+                                  (tl-aldor-scope--entry-type entry)))))
+              (exporter (or (tl-aldor-scope--entry-exporter entry) name)))
+         (tl-aldor-scope--entry member-name src type 'member
+                                name exporter resolved original)))
+     members)))
+
+(defun tl-aldor-scope--domain-member-access (head env globals)
+  "Return (OP-ID . DOMAIN-TYPE) when HEAD denotes a qualified operation.
+HEAD is either `(Qualify OP DOMAIN)' or a domain member selection
+`(Apply DOMAIN OP)' whose OP names an exported member of DOMAIN;
+ENV and GLOBALS resolve the domain and its members."
+  (let (op domain)
+    (cond
+     ((and (tl-abn-node-p head 'Qualify)
+           (tl-abn-node-p (nth 1 head) 'Id)
+           (nth 2 head))
+      (setq op (nth 1 head)
+            domain (nth 2 head)))
+     ((and (tl-abn-node-p head 'Apply)
+           (= (length (cdr head)) 2)
+           (tl-abn-node-p (nth 2 head) 'Id)
+           (nth 1 head))
+      (setq op (nth 2 head)
+            domain (nth 1 head))))
+    (when (and op domain)
+      (let* ((name (tl-aldor-scope--id-name op))
+             (resolved (tl-aldor-scope--resolve-type-instance
+                        domain env globals))
+             (members (and name
+                           (tl-aldor-scope--domain-member-entries
+                            resolved env globals))))
+        (when (cl-some (lambda (entry)
+                         (eq (tl-aldor-scope--entry-name entry) name))
+                       members)
+          (cons op resolved))))))
+
+(defun tl-aldor-scope--member-arity (type)
+  "Return the parameter count of arrow TYPE, or nil."
+  (let ((chain (and type (tl-aldor-scope--arrow-chain type))))
+    (and chain (length (car chain)))))
+
+(defun tl-aldor-scope--interface-member-entry (entry members)
+  "Return the interface member in MEMBERS matching implementation ENTRY.
+The reference compiler gives an implementation declaration the same
+monomorphic arrow type as the corresponding `with' declaration; the
+written parameter names belong to the body and not to the syme type."
+  (let* ((name (tl-aldor-scope--entry-name entry))
+         (src (tl-aldor-scope--entry-src entry))
+         (type (tl-aldor-scope--entry-type entry))
+         (arity (tl-aldor-scope--member-arity type))
+         (candidates
+          (cl-remove-if-not
+           (lambda (candidate)
+             (and (eq (tl-aldor-scope--entry-name candidate) name)
+                  (eq (tl-aldor-scope--entry-kind candidate) 'member)
+                  (tl-aldor-scope--entry-type candidate)
+                  (not (equal (tl-aldor-scope--entry-src candidate) src))))
+           members)))
+    (if arity
+        (cl-find-if
+         (lambda (candidate)
+           (= arity
+              (or (tl-aldor-scope--member-arity
+                   (tl-aldor-scope--entry-type candidate))
+                  -1)))
+         candidates)
+      (car candidates))))
+
+(defun tl-aldor-scope--normalize-member-entry (entry members)
+  "Return ENTRY with its type taken from the matching interface member.
+MEMBERS lists the interface entries; when none matches, ENTRY is
+returned unchanged."
+  (let ((iface (and (eq (tl-aldor-scope--entry-kind entry) 'member)
+                    (tl-aldor-scope--interface-member-entry entry members))))
+    (if (null iface)
+        entry
+      (tl-aldor-scope--entry
+       (tl-aldor-scope--entry-name entry)
+       (tl-aldor-scope--entry-src entry)
+       (tl-aldor-scope--entry-type iface)
+       (tl-aldor-scope--entry-kind entry)
+       (tl-aldor-scope--entry-domain entry)
+       (tl-aldor-scope--entry-exporter entry)
+       (tl-aldor-scope--entry-exporter-type entry)
+       (tl-aldor-scope--entry-original entry)
+       (tl-aldor-scope--entry-lib entry)))))
 
 (defun tl-aldor-scope--body-env (body env globals name)
   "Return the environment for BODY under ENV and GLOBALS in domain NAME."
   (let* ((defs (tl-aldor-scope--collect-body-definitions body name))
          (imports (tl-aldor-scope--collect-body-imports body))
          (members (tl-aldor-scope--domain-members name env globals))
+         ;; Implementation definitions keep their written body types;
+         ;; the interface member list supplies category/prelude entries.
+         (defs defs)
          (local (append defs members env))
          (extras nil))
     (dolist (entry (append members defs))
@@ -1226,25 +2311,79 @@ categories are followed through `tl-aldor-scope--domain-values'."
 
 ;;; Extending the environment
 
+(defun tl-aldor-scope--env-value-entry (name env)
+  "Return the visible local value/parameter entry named NAME in ENV."
+  (and name
+       (cl-find-if
+        (lambda (entry)
+          (and (eq (tl-aldor-scope--entry-name entry) name)
+               (memq (tl-aldor-scope--entry-kind entry) '(value param))))
+        env)))
+
+(defun tl-aldor-scope--assign-entry (target type env)
+  "Return (ENTRY . EXISTING-P) for assignment TARGET of TYPE under ENV.
+An assignment to an already-bound local variable reuses its declaration
+entry, so all uses keep pointing at the original declaration position.
+A new name receives a value entry at the assignment target's position."
+  (let* ((name (and (tl-abn-node-p target 'Id)
+                    (tl-abn-id-name target)))
+         (existing (and name (tl-aldor-scope--env-value-entry name env))))
+    (if existing
+        (cons existing t)
+      (cons (and name
+                 (tl-aldor-scope--entry
+                  name (tl-abn-id-srcpos target) type 'value
+                  tl-aldor-scope--self-domain))
+            nil))))
+
 (defun tl-aldor-scope--collect-expr-assigns (node env globals)
   "Return ENV extended with assignments to names inside expression NODE.
 Assignments evaluated as part of a condition or argument remain visible
 to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
   (cond
    ((not (consp node)) env)
-   ((and (eq (car node) 'Assign)
-         (let ((lhs (nth 1 node)))
-           (or (tl-abn-node-p lhs 'Id)
-               (tl-abn-node-p lhs 'Declare))))
-    (let ((env (tl-aldor-scope--collect-expr-assigns
-                (nth 2 node) env globals)))
-      (tl-aldor-scope--extend node env globals)))
-   ((memq (car node) '(Test Exit If While Apply Comma Seq))
+   ((eq (car node) 'Assign)
+    (let ((local (tl-aldor-scope--collect-expr-assigns
+                  (nth 2 node) env globals)))
+      (tl-aldor-scope--extend node local globals)))
+   ((memq (car node) '(Apply Test Not Exit Or And Comma Sequence))
     (let ((local env))
       (dolist (child (cdr node))
         (setq local (tl-aldor-scope--collect-expr-assigns
                      child local globals)))
       local))
+   ((eq (car node) 'If)
+    ;; Only the condition executes unconditionally before either branch.
+    (tl-aldor-scope--collect-expr-assigns (nth 1 node) env globals))
+   ((eq (car node) 'While)
+    (tl-aldor-scope--collect-expr-assigns (nth 1 node) env globals))
+   ((eq (car node) 'Repeat)
+    (let ((local env))
+      (dolist (iter (nthcdr 2 node))
+        (if (tl-abn-node-p iter 'For)
+            (setq local (tl-aldor-scope--collect-env iter local globals))
+          (setq local (tl-aldor-scope--collect-expr-assigns
+                       (if (tl-abn-node-p iter 'While) (nth 1 iter) iter)
+                       local globals))))
+      (tl-aldor-scope--collect-expr-assigns (nth 1 node) local globals)))
+   ((eq (car node) 'Free)
+    (if (tl-abn-node-p (nth 1 node) 'Assign)
+        (tl-aldor-scope--collect-expr-assigns (nth 1 node) env globals)
+      (let ((local env))
+        (dolist (id (if (tl-abn-node-p (nth 1 node) 'Comma)
+                        (cdr (nth 1 node))
+                      (list (nth 1 node))))
+          (when (tl-abn-node-p id 'Id)
+            (let ((name (tl-abn-id-name id)))
+              (when name
+                (setq local
+                      (cons (tl-aldor-scope--entry
+                             name (tl-abn-id-srcpos id) nil 'value
+                             tl-aldor-scope--self-domain)
+                            local))))))
+        local)))
+   ((eq (car node) 'Qualify)
+    (tl-aldor-scope--collect-expr-assigns (nth 1 node) env globals))
    (t env)))
 
 (defun tl-aldor-scope--extend (node env globals)
@@ -1258,9 +2397,9 @@ to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
    ((eq (car node) 'Declare)
     ;; A `local c: Character;' declaration binds C for the rest of
     ;; the enclosing sequence, exactly like a `:=` definition.
-    (let ((entry (tl-aldor-scope--binding
-                  node 'value tl-aldor-scope--self-domain)))
-      (if entry (cons entry env) env)))
+    (let ((entries (tl-aldor-scope--declaration-entries
+                    node 'value tl-aldor-scope--self-domain)))
+      (append entries env)))
    ((eq (car node) 'Local)
     (let ((inner (nth 1 node)))
       (cond
@@ -1268,13 +2407,43 @@ to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
         (tl-aldor-scope--extend inner env globals))
        ((and (tl-abn-node-p inner 'Assign)
              (tl-abn-node-p (nth 1 inner) 'Declare))
-        (let ((entry (tl-aldor-scope--binding
-                      (nth 1 inner) 'value tl-aldor-scope--self-domain)))
-          (if entry (cons entry env) env)))
+        (let ((entries (tl-aldor-scope--declaration-entries
+                        (nth 1 inner) 'value tl-aldor-scope--self-domain)))
+          (append entries env)))
+       ((tl-abn-node-p inner 'Assign)
+        (tl-aldor-scope--collect-expr-assigns inner env globals))
        (t env))))
    ((memq (car node) '(Exit If While))
     (tl-aldor-scope--collect-expr-assigns
      (nth 1 node) env globals))
+   ((eq (car node) 'Repeat)
+    ;; A while condition can introduce a variable used by the body and
+    ;; also assigned by loop iterations; generator variables stay local.
+    (let ((local env))
+      (dolist (iter (nthcdr 2 node))
+        (cond
+         ((tl-abn-node-p iter 'While)
+          (setq local (tl-aldor-scope--collect-expr-assigns
+                       (nth 1 iter) local globals)))
+         ((tl-abn-node-p iter 'For)
+          (setq local (tl-aldor-scope--collect-env iter local globals)))))
+      (tl-aldor-scope--collect-expr-assigns (nth 1 node) local globals)))
+   ((eq (car node) 'Free)
+    (if (tl-abn-node-p (nth 1 node) 'Assign)
+        (tl-aldor-scope--collect-expr-assigns (nth 1 node) env globals)
+      (let ((local env))
+        (dolist (id (if (tl-abn-node-p (nth 1 node) 'Comma)
+                        (cdr (nth 1 node))
+                      (list (nth 1 node))))
+          (when (tl-abn-node-p id 'Id)
+            (let ((name (tl-abn-id-name id)))
+              (when name
+                (setq local
+                      (cons (tl-aldor-scope--entry
+                             name (tl-abn-id-srcpos id) nil 'value
+                             tl-aldor-scope--self-domain)
+                            local))))))
+        local)))
    ((eq (car node) 'Sequence)
     ;; A body's imports are often grouped in a nested sequence.  They
     ;; are visible to the definitions that follow in the enclosing
@@ -1286,11 +2455,10 @@ to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
     ;; An import list is written in the importing file, so its names
     ;; and types need no archive: bind them for the following forms.
     (dolist (decl (tl-aldor-scope--import-declares node))
-      (let ((entry (tl-aldor-scope--binding
-                    decl 'import tl-aldor-scope--self-domain)))
-        (when entry
-          (tl-aldor-scope--note-external (car entry))
-          (setq env (cons entry env)))))
+      (dolist (entry (tl-aldor-scope--declaration-entries
+                      decl 'import tl-aldor-scope--self-domain))
+        (tl-aldor-scope--note-external (car entry))
+        (setq env (cons entry env))))
     ;; `import from D' writes no list: D's exports come from its
     ;; installed `.asy' summary.  An explicit list does not import the
     ;; rest of D, so only the bare form consults the archive.
@@ -1326,29 +2494,46 @@ to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
                                           (tl-aldor-scope--entry-src entry)
                                           type 'import bhead bhead)))
                           (setq env (cons imported env))))))))
-            (dolist (entry (tl-aldor-scope--instantiate-asy-entries
-                            head target env globals))
-              ;; A body-local import shadows an outer one, so the entry is
-              ;; consed even when the same name is already visible.
-              (tl-aldor-scope--note-external (car entry))
-              (setq env (cons entry env)))))))
+            (let ((imported (tl-aldor-scope--instantiate-asy-entries
+                             head target env globals)))
+              (dolist (entry imported)
+                ;; A body-local import shadows an outer one, so the entry is
+                ;; consed even when the same name is already visible.
+                (tl-aldor-scope--note-external (car entry))
+                (setq env (cons entry env)))
+              ;; Importing a domain also makes the enumerators named in
+              ;; its exported signatures visible, e.g. `import from
+              ;; BooleanFold' brings the `and'/`or' tags of `/' and
+              ;; `import from Token' the tag constants of its fields.
+              (dolist (entry imported)
+                (dolist (enum (tl-aldor-scope--type-enum-entries
+                               (tl-aldor-scope--entry-type entry)))
+                  (unless (assq (car enum) env)
+                    (setq env (cons enum env))))))))))
     env)
    ((and (tl-abn-node-p node 'Assign)
          (tl-abn-node-p (nth 1 node) 'Declare))
-    (let ((entry (tl-aldor-scope--binding
-                  (nth 1 node) 'value tl-aldor-scope--self-domain)))
-      (if entry (cons entry env) env)))
+    (let* ((entries (tl-aldor-scope--declaration-entries
+                     (nth 1 node) 'value tl-aldor-scope--self-domain))
+           (local (tl-aldor-scope--collect-expr-assigns
+                   (nth 2 node) env globals)))
+      (append entries local)))
    ((and (tl-abn-node-p node 'Assign)
          (tl-abn-node-p (nth 1 node) 'Id))
     (let* ((id (nth 1 node))
            (name (tl-abn-id-name id))
-           (type (tl-aldor-scope--infer-type node env globals)))
-      (if (and name type)
-          (cons (tl-aldor-scope--entry name (tl-abn-id-srcpos id)
-                                       type 'value
-                                       tl-aldor-scope--self-domain)
-                env)
-        env)))
+           (local (tl-aldor-scope--collect-expr-assigns
+                   (nth 2 node) env globals))
+           (type (or (let ((e (tl-aldor-scope--env-value-entry name local)))
+                       (and e (tl-aldor-scope--entry-type e)))
+                     (tl-aldor-scope--infer-type (nth 2 node) local globals)
+                     (tl-aldor-scope--infer-type node local globals))))
+      (if name
+          (let ((cell (tl-aldor-scope--assign-entry id type local)))
+            (if (and (car cell) (not (cdr cell)))
+                (cons (car cell) local)
+              local))
+        local)))
    ((and (tl-abn-node-p node 'Assign)
          (tl-abn-node-p (nth 1 node) 'Comma))
     ;; `(a, b) := e' binds every target for the rest of the sequence.
@@ -1357,14 +2542,20 @@ to the statements that follow, as in `zero?(sgn := sign x) => 0; sgn < 0'."
     (let* ((rhs-type (tl-aldor-scope--infer-type (nth 2 node) env globals))
            (components (tl-aldor-scope--tuple-component-types rhs-type)))
       (dolist (target (cdr (nth 1 node)))
-        (let ((name (and (tl-abn-node-p target 'Id)
-                         (tl-abn-id-name target)))
-              (ctype (pop components)))
+        (let* ((decl-p (tl-abn-node-p target 'Declare))
+               (id (if decl-p (nth 1 target) target))
+               (name (and (tl-abn-node-p id 'Id)
+                          (tl-abn-id-name id)))
+               (ctype (if decl-p (nth 2 target) (pop components))))
           (when name
-            (setq env (cons (tl-aldor-scope--entry
-                             name (tl-abn-id-srcpos target) ctype
-                             'value tl-aldor-scope--self-domain)
-                            env))))))
+            (if decl-p
+                (setq env (cons (tl-aldor-scope--entry
+                                 name (tl-abn-id-srcpos id) ctype
+                                 'value tl-aldor-scope--self-domain)
+                                env))
+              (let ((cell (tl-aldor-scope--assign-entry id ctype env)))
+                (when (and (car cell) (not (cdr cell)))
+                  (setq env (cons (car cell) env)))))))))
     env)
    (t env)))
 
@@ -1445,7 +2636,20 @@ untyped instead of being guessed."
         (tl-aldor-scope--infer-type (nth 2 node) env globals expected))
        ((memq (car node) '(Test Exit Return))
         (tl-aldor-scope--infer-type (nth 1 node) env globals expected))
-       ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
+       ((eq (car node) 'Qualify)
+        (let ((access (tl-aldor-scope--domain-member-access
+                       node env globals)))
+          (if access
+              (let* ((op-name (tl-aldor-scope--id-name (car access)))
+                     (entry
+                      (cl-find op-name
+                               (tl-aldor-scope--domain-member-entries
+                                (cdr access) env globals)
+                               :key (lambda (e)
+                                      (tl-aldor-scope--entry-name e)))))
+                (and entry (tl-aldor-scope--entry-type entry)))
+            (tl-aldor-scope--resolve-alias (nth 2 node) env globals))))
+       ((memq (car node) '(PretendTo RestrictTo CoerceTo))
         ;; The second operand is the target type; the value's static
         ;; type is that type, not the source's.
         (tl-aldor-scope--resolve-alias (nth 2 node) env globals))
@@ -1494,13 +2698,24 @@ untyped instead of being guessed."
 EXPECTED is the coerced target type, if any."
   (let* ((head (nth 1 node))
          (args (cddr node))
-         (name (tl-aldor-scope--id-name head))
+         (access (tl-aldor-scope--domain-member-access head env globals))
+         (name (cond
+                (access (tl-aldor-scope--id-name (car access)))
+                (t (tl-aldor-scope--id-name head))))
          (arg-types (mapcar (lambda (arg)
                               (tl-aldor-scope--infer-type arg env globals))
                             args))
-         (entries (and name
-                       (tl-aldor-scope--candidate-entries
-                        name env globals)))
+         (entries
+          (cond
+           (access
+            (let ((op-name (tl-aldor-scope--id-name (car access))))
+              (cl-remove-if-not
+               (lambda (entry)
+                 (eq (tl-aldor-scope--entry-name entry) op-name))
+               (tl-aldor-scope--domain-member-entries
+                (cdr access) env globals))))
+           (name
+            (tl-aldor-scope--candidate-entries name env globals))))
          (selected (and entries
                         (tl-aldor-scope--select-candidate
                          entries arg-types expected))))
@@ -1508,8 +2723,7 @@ EXPECTED is the coerced target type, if any."
      (selected
       (let* ((entry (car selected))
              (subst (cdr selected))
-             (type (tl-aldor-scope--subst-type
-                    (tl-aldor-scope--entry-type entry) subst))
+             (type (tl-aldor-scope--selected-type entry subst))
              (chain (tl-aldor-scope--arrow-chain type))
              (params (car chain))
              (result (cdr chain))
@@ -1570,6 +2784,75 @@ EXPECTED is the coerced target type, if any."
 
 ;;; Walking
 
+(defun tl-aldor-scope--bracket-synthetic-selection
+    (node expected env globals)
+  "Return a synthetic bracket selection for NODE with aggregate EXPECTED.
+EXPECTED is resolved under ENV and GLOBALS.  The reference compiler
+gives a bracket literal coerced to a Record or Union the aggregate type
+as its exporter and a specialized arrow type whose parameters are the
+aggregate's fields or selected branch.  Its `original' syme carries the
+same parameters with the self type as result.  Selecting a random
+archive `bracket' overload would attach the wrong exporter and break
+type-directed lowering."
+  (let* ((args (cddr node))
+         (ty (and expected
+                  (tl-aldor-scope--resolve-alias expected env globals)))
+         (head (and ty (tl-aldor-scope--type-head-name ty)))
+         (declares (and (memq head '(Record Union))
+                        (tl-abn-node-p ty 'Apply)
+                        (cl-remove-if-not
+                         (lambda (x) (tl-abn-node-p x 'Declare))
+                         (cddr ty)))))
+    (when declares
+      (let* ((params
+              (if (eq head 'Union)
+                  (let ((arg (car args)))
+                    (or (and (tl-abn-node-p arg 'Id)
+                             (cl-find (tl-abn-id-name arg) declares
+                                      :key (lambda (d)
+                                             (tl-aldor-scope--id-name
+                                              (nth 1 d)))))
+                        (let ((arg-type
+                               (tl-aldor-scope--infer-type
+                                arg env globals)))
+                          (and arg-type
+                               (cl-find (tl-aldor-scope--type-head-name
+                                         arg-type)
+                                        declares
+                                        :key (lambda (d)
+                                               (tl-aldor-scope--type-head-name
+                                                (nth 2 d))))))
+                        (car declares)))
+                declares))
+             (param-node (cons 'Comma params))
+             (arrow (tl-abn-id '->))
+             (use-type (tl-abn-node 'Apply arrow param-node ty))
+             (orig-type (tl-abn-node
+                         'Apply (tl-abn-id '->)
+                         (cons 'Comma params)
+                         (tl-abn-id '%)))
+             (original (tl-aldor-scope--canonical-syme
+                        'bracket nil orig-type))
+             (entry (tl-aldor-scope--entry
+                     'bracket nil use-type 'import head head ty
+                     original)))
+        ;; A bracketed Record whose local domain defines a bracket
+        ;; member for this call's arity keeps that member; only the
+        ;; generic language bracket is replaced.  A local member for a
+        ;; different arity (List's unary Tuple/Generator constructors)
+        ;; does not capture a multi-field Record literal.
+        (and (not (cl-some
+                   (lambda (candidate)
+                     (and (eq (tl-aldor-scope--entry-kind candidate) 'member)
+                          (let ((chain
+                                 (tl-aldor-scope--arrow-chain
+                                  (tl-aldor-scope--entry-type candidate))))
+                            (and chain
+                                 (= (length (car chain)) (length args))))))
+                   (tl-aldor-scope--candidate-entries
+                    'bracket env globals)))
+             (cons entry nil))))))
+
 (defun tl-aldor-scope--apply-selection (node env globals expected)
   "Return the selected candidate for Apply NODE under ENV, GLOBALS and EXPECTED.
 The result is (ENTRY . SUBST), or nil when the head is not an
@@ -1577,8 +2860,11 @@ overloadable name.  A bracket expression is typed by its expected
 aggregate or by `--infer-apply', not by the many archive `bracket'
 exports."
   (let* ((head (nth 1 node))
-         (name (tl-aldor-scope--id-name head))
          (args (cddr node))
+         (access (tl-aldor-scope--domain-member-access head env globals))
+         (name (cond
+                (access (tl-aldor-scope--id-name (car access)))
+                (t (tl-aldor-scope--id-name head))))
          (arg-types (mapcar (lambda (arg)
                               ;; A numeric literal adapts to the
                               ;; candidate's parameter, so it does not
@@ -1589,27 +2875,39 @@ exports."
                                             (tl-abn-id-name arg)))
                                 (tl-aldor-scope--infer-type arg env globals)))
                             args))
-         (entries (and name
-                       (tl-aldor-scope--candidate-entries
-                        name env globals))))
-    (and entries
-         (not (and (eq name 'bracket)
-                   (tl-aldor-scope--bracket-arg-expectations
-                    expected args env globals)
-                   ;; A bracket coerced to a Union constructs the union
-                   ;; value itself, not a method of the enclosing domain.
-                   ;; A Record coercion may still name a domain's own
-                   ;; local bracket constructors (as in `sal_langx'),
-                   ;; whose parameter types pick the overload.
-                   (or (eq (tl-aldor-scope--type-head-name
-                            (tl-aldor-scope--resolve-alias
-                             expected env globals))
-                           'Union)
-                       (not (cl-some (lambda (entry)
-                                       (eq (tl-aldor-scope--entry-kind entry)
-                                           'member))
-                                     entries)))))
-         (tl-aldor-scope--select-candidate entries arg-types expected))))
+         (entries
+          (cond
+           (access
+            (let ((op-name (tl-aldor-scope--id-name (car access))))
+              (cl-remove-if-not
+               (lambda (entry)
+                 (eq (tl-aldor-scope--entry-name entry) op-name))
+               (tl-aldor-scope--domain-member-entries
+                (cdr access) env globals))))
+           (name
+            (tl-aldor-scope--candidate-entries name env globals)))))
+    (or (and (eq name 'bracket)
+             (tl-aldor-scope--bracket-synthetic-selection
+              node expected env globals))
+        (and entries
+             (not (and (eq name 'bracket)
+                       (tl-aldor-scope--bracket-arg-expectations
+                        expected args env globals)
+                       ;; A bracket coerced to a Union constructs the union
+                       ;; value itself, not a method of the enclosing domain.
+                       ;; A Record coercion may still name a domain's own
+                       ;; local bracket constructors (as in `sal_langx'),
+                       ;; whose parameter types pick the overload.
+                       (or (eq (tl-aldor-scope--type-head-name
+                                (tl-aldor-scope--resolve-alias
+                                 expected env globals))
+                               'Union)
+                           (not (cl-some (lambda (entry)
+                                           (eq (tl-aldor-scope--entry-kind entry)
+                                               'member))
+                                         entries)))))
+             (tl-aldor-scope--select-candidate
+              entries arg-types expected)))))
 
 (defun tl-aldor-scope--bracket-arg-expectations (expected args env globals)
   "Return the expected type of each element in ARGS under EXPECTED.
@@ -1641,41 +2939,129 @@ it selects between overloads and types literal aggregates."
   (cond
    ((not (consp node)) nil)
    ((eq (car node) 'Id)
-    (let* ((name (tl-abn-id-name node))
+    (let* ((name-cell (tl-abn-id-name-cell node))
+           (name (tl-abn-id-name node))
+           (nil-p (and name-cell (null (cdr name-cell))))
            (numeric (tl-aldor-scope--numeric-id-p name))
-           (entries (and (or (not numeric) expected)
+           (self (and (eq name '%)
+                      tl-aldor-scope--self-domain))
+           (entries (and name (not self)
+                         (or (not numeric) expected)
                          (tl-aldor-scope--candidate-entries
                           name env globals)))
            (entry (and entries
                        (tl-aldor-scope--value-entry entries expected))))
-      (when entry
-        (tl-aldor-scope--annotate node entry))
-      (tl-aldor-scope--note-type
-       node (or (and entry (tl-aldor-scope--entry-type entry))
-                (and numeric
-                     (if tl-aldor-scope--self-domain
-                         (tl-abn-id tl-aldor-scope--self-domain)
-                       (tl-abn-id 'MachineInteger)))
-                (and (eq name '%)
-                     tl-aldor-scope--self-domain
-                     (tl-abn-id tl-aldor-scope--self-domain))))))
+      (cond
+       (self
+        (tl-aldor-scope--annotate
+         node (tl-aldor-scope--entry
+               '% nil "-- Domain --" 'self))
+        (tl-aldor-scope--note-type node (tl-abn-id self)))
+       (entry
+        (tl-aldor-scope--annotate node entry)
+        (let ((entry-type (tl-aldor-scope--entry-type entry)))
+          (when entry-type
+            (tl-aldor-scope--note-type node entry-type))))
+       (numeric
+        (let* ((num-type (if (and expected
+                                  (not (tl-aldor-scope--type-head-name
+                                        expected)))
+                             expected
+                           (if tl-aldor-scope--self-domain
+                               (tl-abn-id tl-aldor-scope--self-domain)
+                             (tl-abn-id 'MachineInteger)))))
+          (tl-aldor-scope--annotate
+           node (tl-aldor-scope--entry
+                 name (tl-abn-id-srcpos node) num-type
+                 'value tl-aldor-scope--self-domain))
+          (tl-aldor-scope--note-type node num-type)))
+       (nil-p
+        (let* ((nil-type (or (and expected
+                                  (not (tl-aldor-scope--contains-node-p
+                                        expected node))
+                                  expected)
+                             (and tl-aldor-scope--self-domain
+                                  (tl-abn-id tl-aldor-scope--self-domain))
+                             (tl-abn-id 'Pointer))))
+          (tl-aldor-scope--annotate
+           node (tl-aldor-scope--entry
+                 nil (tl-abn-id-srcpos node) nil-type
+                 'value tl-aldor-scope--self-domain))
+          (tl-aldor-scope--note-type node nil-type)))
+       ((eq name 'case)
+        ;; `case' is a language operator testing a Union tag; when no
+        ;; user definition shadows it, bind it as a built-in selector.
+        (let ((entry (tl-aldor-scope--entry
+                      name (tl-abn-id-srcpos node) nil 'builtin)))
+          (tl-aldor-scope--annotate node entry)
+          (tl-aldor-scope--note-type node nil)))
+       (name
+        (tl-aldor-scope--record-unresolved
+         name (tl-abn-id-srcpos node))))))
    ((eq (car node) 'Declare)
     (tl-aldor-scope--walk-type (nth 2 node) globals env)
-    (tl-aldor-scope--annotate
-     (nth 1 node) (tl-aldor-scope--binding node)))
+    (let ((entries (tl-aldor-scope--declaration-entries node)))
+      (dolist (target (tl-aldor-scope--declaration-targets node))
+        (let* ((name (tl-aldor-id-name-safe target))
+               (src (tl-abn-id-srcpos target))
+               (selected
+                (or (cl-find-if
+                     (lambda (candidate)
+                       (and (equal (tl-aldor-scope--entry-src candidate) src)
+                            (eq (tl-aldor-scope--entry-name candidate) name)))
+                     entries)
+                    (and name
+                         (cl-find-if
+                          (lambda (candidate)
+                            (and (equal (tl-aldor-scope--entry-src candidate)
+                                        src)
+                                 (eq (tl-aldor-scope--entry-name candidate)
+                                     name)))
+                          (tl-aldor-scope--candidate-entries
+                           name env globals))))))
+          (tl-aldor-scope--annotate
+           target
+           (or selected
+               (and (tl-abn-id-name-cell target)
+                    (tl-aldor-scope--entry
+                     name src (nth 2 node) 'value
+                     tl-aldor-scope--self-domain))))))))
    ((eq (car node) 'Define)
     (let ((decl (nth 1 node)))
       (if (tl-abn-node-p decl 'Id)
           ;; A type alias: its value is a type expression, not code.
           (let* ((name (tl-abn-id-name decl))
-                 (entry (or (car (tl-aldor-scope--candidate-entries
-                                  name env globals))
+                 (src (tl-abn-id-srcpos decl))
+                 (entry (or (and name
+                                 (cl-find-if
+                                  (lambda (candidate)
+                                    (and (eq (tl-aldor-scope--entry-kind
+                                              candidate)
+                                             'alias)
+                                         (equal
+                                          (tl-aldor-scope--entry-src
+                                           candidate)
+                                          src)))
+                                  (tl-aldor-scope--candidate-entries
+                                   name env globals)))
                             (tl-aldor-scope--define-binding node 'alias))))
             (when entry
               (tl-aldor-scope--annotate decl entry))
             (tl-aldor-scope--walk-type (nth 2 node) globals env))
-        (let* ((entry (tl-aldor-scope--binding
-                       decl 'def tl-aldor-scope--self-domain))
+        (let* ((existing
+                (and (tl-abn-node-p decl 'Declare)
+                     (let ((name (tl-aldor-id-name-safe (nth 1 decl)))
+                           (src (tl-abn-id-srcpos (nth 1 decl))))
+                       (cl-find-if
+                        (lambda (candidate)
+                          (and (eq (tl-aldor-scope--entry-name candidate)
+                                   name)
+                               (equal (tl-aldor-scope--entry-src candidate)
+                                      src)))
+                        env))))
+               (entry (or existing
+                          (tl-aldor-scope--binding
+                           decl 'def tl-aldor-scope--self-domain)))
                (type (and (tl-abn-node-p decl 'Declare) (nth 2 decl)))
                (body (nth 2 node))
                (core (tl-aldor-scope--type-core body))
@@ -1708,7 +3094,7 @@ it selects between overloads and types literal aggregates."
                body body-env globals
                (and type
                     (let ((chain (tl-aldor-scope--arrow-chain type)))
-                      (and chain (cdr chain)))))
+                      (if chain (cdr chain) type))))
               (when (and type (not domain-body-p))
                 ;; The declared type also types the value expression; a
                 ;; bracket literal (`[7, true]') is lowered through it.
@@ -1722,7 +3108,7 @@ it selects between overloads and types literal aggregates."
            (rtype (nth 2 node))
            (rtype (if (tl-abn-node-p rtype 'Nothing) nil rtype))
            (body-env (tl-aldor-scope--bind-params decls env globals)))
-      (tl-aldor-scope--walk (nth 2 node) env globals)
+      (tl-aldor-scope--walk-type (nth 2 node) globals env)
       (tl-aldor-scope--walk (nth 3 node) body-env globals rtype)
       (tl-aldor-scope--note-type
        node (tl-aldor-scope--lambda-type
@@ -1731,7 +3117,39 @@ it selects between overloads and types literal aggregates."
                             (nth 3 node) body-env globals rtype))
                       (tl-aldor-scope--infer-type
                        (nth 3 node) body-env globals))))))
-   ((memq (car node) '(PretendTo RestrictTo CoerceTo Qualify))
+   ((eq (car node) 'Qualify)
+    (let ((access (tl-aldor-scope--domain-member-access
+                   node env globals)))
+      (if access
+          ;; `(Qualify OP DOMAIN)' selects OP from DOMAIN's exported
+          ;; operations; the qualifier is a type expression, not a
+          ;; coerced value.
+          (let* ((op (car access))
+                 (op-name (tl-aldor-scope--id-name op))
+                 (entry
+                  (cl-find op-name
+                           (tl-aldor-scope--domain-member-entries
+                            (cdr access) env globals)
+                           :key (lambda (e)
+                                  (tl-aldor-scope--entry-name e)))))
+            (tl-aldor-scope--walk-type (nth 2 node) globals env)
+            (when entry
+              (tl-aldor-scope--annotate op entry)
+              (tl-aldor-scope--note-type
+               op (tl-aldor-scope--entry-type entry))
+              (tl-aldor-scope--note-type
+               node (tl-aldor-scope--entry-type entry))))
+        ;; Otherwise it is a value qualification/coercion such as
+        ;; `nil$Pointer': its static type is the target domain.
+        (let* ((target (nth 2 node))
+               (expected (tl-aldor-scope--resolve-alias
+                          target env globals)))
+          (tl-aldor-scope--walk (nth 2 node) env globals)
+          (tl-aldor-scope--walk (nth 1 node) env globals expected)
+          (when (tl-abn-node-p (nth 1 node) 'Apply)
+            (tl-aldor-scope--note-type (nth 1 node) expected))
+          (tl-aldor-scope--note-type node expected)))))
+   ((memq (car node) '(PretendTo RestrictTo CoerceTo))
     ;; The target type of a coercion is the static type of its value.
     ;; `per [x]' expands to `RestrictTo (bracket x) Rep', where the
     ;; bracket constructor must see the target type (`Record'/`Union'
@@ -1751,113 +3169,339 @@ it selects between overloads and types literal aggregates."
    ((eq (car node) 'Assign)
     (let* ((lhs (nth 1 node))
            (rhs (nth 2 node))
-           (lhs-type (cond
-                      ((and (tl-abn-node-p lhs 'Declare) (nth 2 lhs))
-                       (nth 2 lhs))
-                      ((tl-abn-node-p lhs 'Id)
-                       (let* ((name (tl-abn-id-name lhs))
-                              (entry (and name
-                                          (cl-find-if
-                                           (lambda (e)
-                                             (and (eq (tl-aldor-scope--entry-name e)
-                                                      name)
-                                                  (memq (tl-aldor-scope--entry-kind e)
-                                                        '(value param))))
-                                           env))))
-                         (and entry (tl-aldor-scope--entry-type entry))))))
-           (type (or lhs-type
-                     (tl-aldor-scope--infer-type rhs env globals))))
+           (lhs-type
+            (cond
+             ((and (tl-abn-node-p lhs 'Declare) (nth 2 lhs))
+              (progn (tl-aldor-scope--walk-type (nth 2 lhs) globals env)
+                     (nth 2 lhs)))
+             ((tl-abn-node-p lhs 'Id)
+              (let* ((name (tl-abn-id-name lhs))
+                     (entry (and name
+                                 (tl-aldor-scope--env-value-entry name env))))
+                (and entry (tl-aldor-scope--entry-type entry))))
+             ((tl-abn-node-p lhs 'Comma)
+              (let* ((rhs-type (tl-aldor-scope--infer-type rhs env globals))
+                     (components (tl-aldor-scope--tuple-component-types
+                                  rhs-type)))
+                (and components
+                     (tl-abn-node 'Comma
+                                  (mapcar
+                                   (lambda (target)
+                                     (cond
+                                      ((tl-abn-node-p target 'Declare)
+                                       (nth 2 target))
+                                      (t (or (pop components) 'Nothing))))
+                                   (cdr lhs))))))
+             (t nil)))
+           (type (or (and (not (tl-abn-node-p lhs 'Comma)) lhs-type)
+                     (tl-aldor-scope--infer-type rhs env globals lhs-type))))
       (if (tl-abn-node-p lhs 'Comma)
-          (let* ((components (tl-aldor-scope--tuple-component-types type)))
-            (tl-aldor-scope--walk rhs env globals type)
+          (let* ((rhs-type (or (tl-aldor-scope--infer-type rhs env globals)
+                               (and (tl-abn-node-p type 'Comma) type)))
+                 (components (tl-aldor-scope--tuple-component-types rhs-type)))
+            (tl-aldor-scope--walk rhs env globals rhs-type)
             (dolist (target (cdr lhs))
-              (let ((ctype (pop components)))
-                (if (tl-abn-node-p target 'Id)
-                    (progn
-                      (tl-aldor-scope--walk target env globals ctype)
-                      (when ctype
-                        (tl-aldor-scope--annotate
-                         target (tl-aldor-scope--entry
-                                 (tl-abn-id-name target)
-                                 (tl-abn-id-srcpos target)
-                                 ctype 'value
-                                 tl-aldor-scope--self-domain))
-                        (tl-aldor-scope--note-type target ctype)))
-                  (tl-aldor-scope--walk target env globals ctype))))
-            (when type
-              (tl-aldor-scope--note-type rhs type)
-              (tl-aldor-scope--note-type node type)))
-        (tl-aldor-scope--walk lhs env globals)
-        (tl-aldor-scope--walk rhs env globals (or lhs-type type))
+              (let* ((decl-p (tl-abn-node-p target 'Declare))
+                     (id (if decl-p (nth 1 target) target))
+                     (ctype (if decl-p
+                                (progn
+                                  (tl-aldor-scope--walk-type
+                                   (nth 2 target) globals env)
+                                  (nth 2 target))
+                              (pop components))))
+                (when (tl-abn-node-p id 'Id)
+                  (cond
+                   (decl-p
+                    (let ((entry (tl-aldor-scope--entry
+                                  (tl-aldor-id-name-safe id)
+                                  (tl-abn-id-srcpos id) ctype 'value
+                                  tl-aldor-scope--self-domain)))
+                      (tl-aldor-scope--annotate id entry)
+                      (when ctype (tl-aldor-scope--note-type id ctype))))
+                   ((tl-aldor-id-name-safe id)
+                    (let ((entry (tl-aldor-scope--entry
+                                  (tl-aldor-id-name-safe id)
+                                  (tl-abn-id-srcpos id) ctype 'value
+                                  tl-aldor-scope--self-domain)))
+                      (tl-aldor-scope--annotate id entry)
+                      (when ctype (tl-aldor-scope--note-type id ctype))))
+                   (t (tl-aldor-scope--walk id env globals ctype))))))
+            (when rhs-type
+              (tl-aldor-scope--note-type rhs rhs-type)
+              (tl-aldor-scope--note-type node rhs-type)))
+        (cond
+         ((tl-abn-node-p lhs 'Declare)
+          (let ((id (nth 1 lhs)))
+            (tl-aldor-scope--walk rhs env globals (or lhs-type type))
+            (when (tl-abn-node-p id 'Id)
+              (let ((entry (tl-aldor-scope--entry
+                            (tl-aldor-id-name-safe id)
+                            (tl-abn-id-srcpos id) (or lhs-type type)
+                            'value tl-aldor-scope--self-domain)))
+                (tl-aldor-scope--annotate id entry)
+                (when (or lhs-type type)
+                  (tl-aldor-scope--note-type id (or lhs-type type)))))))
+         ((tl-abn-node-p lhs 'Id)
+          (when (tl-aldor-id-name-safe lhs)
+            (let* ((entry (or (tl-aldor-scope--env-value-entry
+                               (tl-abn-id-name lhs) env)
+                              (tl-aldor-scope--entry
+                               (tl-abn-id-name lhs)
+                               (tl-abn-id-srcpos lhs) type 'value
+                               tl-aldor-scope--self-domain))))
+              (tl-aldor-scope--annotate lhs entry)
+              (when type (tl-aldor-scope--note-type lhs type))))
+          (tl-aldor-scope--walk rhs env globals (or lhs-type type)))
+         (t
+          (tl-aldor-scope--walk lhs env globals)
+          (tl-aldor-scope--walk rhs env globals (or lhs-type type)))))
         (when type
           (tl-aldor-scope--note-type rhs type)
-          (if (tl-abn-node-p lhs 'Id)
-              (progn
-                (tl-aldor-scope--annotate
-                 lhs (tl-aldor-scope--entry
-                      (tl-abn-id-name lhs) (tl-abn-id-srcpos lhs) type
-                      'value tl-aldor-scope--self-domain))
-                ;; The assigned name now has the RHS type; an outer
-                ;; import of the same name must not keep typing it.
-                (tl-aldor-scope--note-type lhs type)
-                (tl-aldor-scope--note-type node type))
-            (tl-aldor-scope--note-type node type))))))
+          (tl-aldor-scope--note-type node type))))
    ((eq (car node) 'Apply)
     ;; Walk the head and arguments first, then select the overload with
     ;; the actual argument types.  A second pass gives each argument its
     ;; parameter's expected type, which resolves nested literals and
-    ;; aggregate brackets.
+    ;; aggregate brackets.  A non-call application with one Id argument
+    ;; is a field/index projection of its receiver expression, or a
+    ;; domain member reference `D.op'.
     (let* ((head (nth 1 node))
            (args (cddr node))
-           (selected (tl-aldor-scope--apply-selection
-                      node env globals expected)))
-      (if (tl-abn-node-p head 'Id)
+           (head-access (tl-aldor-scope--domain-member-access
+                         head env globals))
+           (direct-access
+            (and (null head-access)
+                 (tl-aldor-scope--domain-member-access
+                  node env globals))))
+      (if direct-access
+          ;; `(Apply DOMAIN OP)': select a member of DOMAIN, e.g.
+          ;; `D.foo' used as a value.
+          (let* ((op (car direct-access))
+                 (op-name (tl-aldor-scope--id-name op))
+                 (entry
+                  (cl-find op-name
+                           (tl-aldor-scope--domain-member-entries
+                            (cdr direct-access) env globals)
+                           :key (lambda (e)
+                                  (tl-aldor-scope--entry-name e)))))
+            (tl-aldor-scope--walk-type (nth 1 node) globals env)
+            (when entry
+              (tl-aldor-scope--annotate op entry)
+              (tl-aldor-scope--note-type
+               op (tl-aldor-scope--entry-type entry))
+              (tl-aldor-scope--note-type
+               node (tl-aldor-scope--entry-type entry))))
+        (let* ((selected (tl-aldor-scope--apply-selection
+                          node env globals expected))
+               (head-name (tl-aldor-scope--id-name head)))
           (tl-aldor-scope--walk head env globals)
-        (tl-aldor-scope--walk head env globals))
-      (let ((expectations
-             (and (null selected)
-                  (tl-abn-node-p head 'Id)
-                  (eq (tl-abn-id-name head) 'bracket)
-                  (tl-aldor-scope--bracket-arg-expectations
-                   expected args env globals))))
-        (if expectations
-            (cl-loop for arg in args
-                     for et in expectations
-                     do (tl-aldor-scope--walk arg env globals et))
-          (dolist (arg args)
-            (tl-aldor-scope--walk arg env globals))))
-      (when selected
-        (let* ((entry (car selected))
-               (subst (cdr selected))
-               (type (tl-aldor-scope--subst-type
-                      (tl-aldor-scope--entry-type entry) subst))
-               (chain (tl-aldor-scope--arrow-chain type))
-               (params (car chain)))
-          (when (tl-abn-node-p head 'Id)
-            (tl-aldor-scope--annotate
-             head (tl-aldor-scope--entry
-                   (tl-abn-id-name head)
-                   (tl-aldor-scope--entry-src entry)
-                   type (tl-aldor-scope--entry-kind entry)
-                   (tl-aldor-scope--entry-domain entry)
-                   (tl-aldor-scope--entry-exporter entry)))
-            (tl-aldor-scope--note-type head type))
-          (cl-loop for arg in args
-                   for param in params
-                   do (when param
-                        (tl-aldor-scope--walk
-                         arg env globals
-                         (tl-aldor-scope--subst-type param subst))))))
+          (let* ((receiver-type (and (null selected)
+                                     (tl-aldor-scope--infer-type
+                                      head env globals)))
+                 (field-id (and (null selected)
+                                (= (length args) 1)
+                                (tl-abn-node-p (car args) 'Id)
+                                (car args)))
+                 (field-name (and field-id (tl-abn-id-name field-id)))
+                 (field-type (and field-id receiver-type
+                                  (tl-aldor-scope--projection-field-type
+                                   receiver-type field-name env globals))))
+            (cond
+             ;; `case (x, tag)': the tag names one of the union's
+             ;; branches, not a variable in scope.  Bind it to that
+             ;; branch declaration so an unresolved-name report does not
+             ;; treat a valid branch selector as a missing variable.
+             ((and (eq head-name 'case)
+                   (= (length args) 2)
+                   (tl-abn-node-p (cadr args) 'Id))
+              (let* ((recv (car args))
+                     (tag (cadr args))
+                     (receiving (tl-aldor-scope--resolve-alias
+                                 (tl-aldor-scope--infer-type
+                                  recv env globals)
+                                 env globals))
+                     (owner (and (tl-abn-node-p receiving 'Apply)
+                                 (eq (tl-aldor-scope--type-head-name
+                                      receiving)
+                                     'Union)
+                                 receiving))
+                     (declares
+                      (and owner
+                           (cl-remove-if-not
+                            (lambda (x) (tl-abn-node-p x 'Declare))
+                            (cddr owner))))
+                     (decl (and declares
+                                (cl-find (tl-abn-id-name tag) declares
+                                         :key (lambda (d)
+                                                (tl-aldor-scope--id-name
+                                                 (nth 1 d)))))))
+                (tl-aldor-scope--walk recv env globals)
+                (if decl
+                    (let* ((branch-id (nth 1 decl))
+                           (branch-src (tl-abn-id-srcpos branch-id))
+                           (branch-type (nth 2 decl))
+                           (branch-name (tl-abn-id-name tag))
+                           (original
+                            (tl-aldor-scope--canonical-syme
+                             branch-name branch-src branch-type))
+                           (entry
+                            (tl-aldor-scope--entry
+                             branch-name nil branch-type 'import
+                             'Union 'Union branch-type original)))
+                      (tl-aldor-scope--annotate tag entry)
+                      (tl-aldor-scope--note-type tag branch-type)
+                      (tl-aldor-scope--note-type node (tl-abn-id 'Boolean)))
+                  (tl-aldor-scope--walk tag env globals))))
+             (field-type
+              (let* ((ty (tl-aldor-scope--resolve-alias
+                          receiver-type env globals))
+                     (owner (tl-aldor-scope--type-head-name ty))
+                     (entry (tl-aldor-scope--entry
+                             field-name (tl-abn-id-srcpos field-id)
+                             field-type 'member owner owner)))
+                (tl-aldor-scope--annotate field-id entry)
+                (tl-aldor-scope--note-type field-id field-type)
+                (tl-aldor-scope--note-type node field-type)))
+             (t
+              (let ((expectations
+                     (and (null selected)
+                          (tl-abn-node-p head 'Id)
+                          (eq (tl-abn-id-name head) 'bracket)
+                          (tl-aldor-scope--bracket-arg-expectations
+                           expected args env globals))))
+                (if expectations
+                    (cl-loop for arg in args
+                             for et in expectations
+                             do (tl-aldor-scope--walk arg env globals et))
+                  (dolist (arg args)
+                    (tl-aldor-scope--walk arg env globals)))))))
+          (when selected
+            (let* ((entry (car selected))
+                   (subst (cdr selected))
+                   (type (tl-aldor-scope--selected-type entry subst))
+                   (chain (tl-aldor-scope--arrow-chain type))
+                   (params (car chain))
+                   (op-id (cond
+                           ((tl-abn-node-p head 'Id) head)
+                           (head-access (car head-access))
+                           (t nil))))
+              (when op-id
+                (tl-aldor-scope--annotate
+                 op-id (tl-aldor-scope--entry
+                        (tl-abn-id-name op-id)
+                        (tl-aldor-scope--entry-src entry)
+                        type (tl-aldor-scope--entry-kind entry)
+                        (tl-aldor-scope--entry-domain entry)
+                        (tl-aldor-scope--entry-exporter entry)
+                        (tl-aldor-scope--entry-exporter-type entry)
+                        (tl-aldor-scope--entry-original entry)))
+                (tl-aldor-scope--note-type op-id type))
+              (cl-loop for arg in args
+                       for param in params
+                       do (when param
+                            (tl-aldor-scope--walk
+                             arg env globals
+                             (tl-aldor-scope--subst-type
+                              param subst))))))
+          (unless (tl-aldor-scope--node-type node)
+            (tl-aldor-scope--note-type
+             node (tl-aldor-scope--infer-apply
+                   node env globals expected)))))))
+   ((eq (car node) 'If)
+    (let* ((test (nth 1 node))
+           (local (tl-aldor-scope--collect-expr-assigns
+                   test env globals)))
+      (tl-aldor-scope--walk test env globals)
+      (tl-aldor-scope--walk (nth 2 node) local globals expected)
+      (when (nth 3 node)
+        (tl-aldor-scope--walk (nth 3 node) local globals expected)))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals expected)))
+   ((eq (car node) 'While)
+    (let* ((test (nth 1 node))
+           (local (tl-aldor-scope--collect-expr-assigns
+                   test env globals)))
+      (tl-aldor-scope--walk test env globals)
       (tl-aldor-scope--note-type
-       node (tl-aldor-scope--infer-apply node env globals expected))))
+       node (tl-aldor-scope--infer-type node local globals expected))))
+   ((eq (car node) 'Test)
+    (tl-aldor-scope--walk (nth 1 node) env globals)
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals expected)))
+   ((memq (car node) '(Or And))
+    (let ((local env))
+      (dolist (child (cdr node))
+        (tl-aldor-scope--walk child local globals)
+        (setq local (tl-aldor-scope--collect-expr-assigns
+                     child local globals))))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals expected)))
+   ((eq (car node) 'Free)
+    (let ((targets (nth 1 node)))
+      (if (tl-abn-node-p targets 'Assign)
+          (let* ((lhs (nth 1 targets))
+                 (rhs (nth 2 targets))
+                 (id (if (tl-abn-node-p lhs 'Declare) (nth 1 lhs) lhs))
+                 (declared (and (tl-abn-node-p lhs 'Declare)
+                                (nth 2 lhs)))
+                 (name (and (tl-abn-node-p id 'Id)
+                            (tl-abn-id-name id)))
+                 (existing (and name
+                                (tl-aldor-scope--env-value-entry name env)))
+                 (rhs-type (and (not declared)
+                                (tl-aldor-scope--infer-type
+                                 rhs env globals)))
+                 (entry (or existing
+                            (and name
+                                 (tl-aldor-scope--entry
+                                  name (tl-abn-id-srcpos id)
+                                  (or declared rhs-type) 'value
+                                  tl-aldor-scope--self-domain)))))
+            (when declared
+              (tl-aldor-scope--walk-type declared globals env))
+            (when entry
+              (tl-aldor-scope--annotate id entry))
+            (when (and entry (or declared rhs-type))
+              (tl-aldor-scope--note-type
+               id (or declared rhs-type)))
+            (tl-aldor-scope--walk rhs env globals (or declared rhs-type))
+            (when (and entry (tl-aldor-scope--entry-type entry))
+              (tl-aldor-scope--note-type
+               targets (tl-aldor-scope--entry-type entry))))
+        (dolist (id (if (tl-abn-node-p targets 'Comma)
+                        (cdr targets)
+                      (list targets)))
+          (when (tl-abn-node-p id 'Id)
+            (let* ((name (tl-abn-id-name id))
+                   (existing (and name
+                                  (tl-aldor-scope--value-entry
+                                   (tl-aldor-scope--candidate-entries
+                                    name env globals)
+                                   nil)))
+                   (entry (or existing
+                              (and name
+                                   (tl-aldor-scope--entry
+                                    name (tl-abn-id-srcpos id) nil 'value
+                                    tl-aldor-scope--self-domain)))))
+              (when entry
+                (tl-aldor-scope--annotate id entry)))))))
+    (tl-aldor-scope--note-type
+     node (tl-aldor-scope--infer-type node env globals expected)))
    ((eq (car node) 'Sequence)
     (let ((local env) (last nil))
+      ;; Block-scoped imports are visible throughout the block, so bind
+      ;; them before walking any child.  Later local definitions still
+      ;; shadow an imported name at the point they are introduced.
+      (dolist (import (tl-aldor-scope--sequence-imports node))
+        (setq local (tl-aldor-scope--extend import local globals)))
       (dolist (child (cdr node))
         (unless (tl-abn-node-p child 'Nothing)
           (setq last child))
         (tl-aldor-scope--walk child local globals
                               (and (eq child last) expected))
-        (setq local (tl-aldor-scope--extend child local globals)))
+        (unless (memq (car-safe child)
+                      '(Import ForeignImport Builtin))
+          (setq local (tl-aldor-scope--extend child local globals))))
       (tl-aldor-scope--note-type
        node (tl-aldor-scope--infer-type node env globals expected))))
    ((eq (car node) 'Label)
@@ -1915,7 +3559,9 @@ it selects between overloads and types literal aggregates."
                      head left env globals)))))))
           (tl-aldor-scope--note-external (car entry))
           (setq local (cons entry local))))
-      (tl-aldor-scope--walk (nth 1 node) env globals)
+      (setq local (tl-aldor-scope--collect-expr-assigns
+                   (nth 1 node) local globals))
+      (tl-aldor-scope--walk (nth 1 node) local globals)
       (when (nth 2 node)
         (tl-aldor-scope--walk (nth 2 node) local globals expected)))
     (tl-aldor-scope--note-type
@@ -1923,11 +3569,18 @@ it selects between overloads and types literal aggregates."
    ((eq (car node) 'Repeat)
     ;; A generator binds its variable for the loop body; the type comes
     ;; from the generator's elements (or a literal list's elements).
+    ;; A `while' condition can bind a variable used in the body.
     (let ((local env))
       (dolist (iter (nthcdr 2 node))
         (if (tl-abn-node-p iter 'For)
             (setq local (tl-aldor-scope--bind-generator iter local globals))
-          (tl-aldor-scope--walk iter local globals)))
+          (progn
+            (tl-aldor-scope--walk iter local globals)
+            (setq local (tl-aldor-scope--collect-expr-assigns
+                         (if (tl-abn-node-p iter 'While)
+                             (nth 1 iter)
+                           iter)
+                         local globals)))))
       (tl-aldor-scope--walk (nth 1 node) local globals))
     (tl-aldor-scope--note-type
      node (tl-aldor-scope--infer-type node env globals expected)))
@@ -1942,14 +3595,35 @@ it selects between overloads and types literal aggregates."
     (tl-aldor-scope--note-type
      node (tl-aldor-scope--infer-type node env globals expected)))
    ((memq (car node) '(Import ForeignImport Builtin))
-    (dolist (decl (tl-aldor-scope--import-declares node))
-      (tl-aldor-scope--walk-type (nth 2 decl) globals env)
-      (tl-aldor-scope--annotate (nth 1 decl)
-                                (tl-aldor-scope--binding decl 'import))))
+    (let* ((target (nth 2 node))
+           (head (and (not (tl-abn-node-p target 'Comma))
+                      (tl-aldor-scope--domain-head-name target)))
+           (tl-aldor-scope--self-domain
+            (or head tl-aldor-scope--self-domain)))
+      (when (and target (not (tl-abn-node-p target 'Nothing)))
+        (tl-aldor-scope--walk-type target globals env))
+      (dolist (decl (tl-aldor-scope--import-declares node))
+        (tl-aldor-scope--walk-type (nth 2 decl) globals env)
+        (dolist (entry (tl-aldor-scope--declaration-entries decl 'import))
+          (dolist (target (tl-aldor-scope--declaration-targets decl))
+            (when (eq (tl-aldor-scope--entry-name entry)
+                      (tl-aldor-id-name-safe target))
+              (tl-aldor-scope--annotate target entry)))))))
    ((eq (car node) 'With)
     ;; The base is a type; the within half declares the domain's
-    ;; members, whose names a following implementing body inherits.
-    (tl-aldor-scope--walk (nth 2 node) env globals)
+    ;; members and may carry category `default' implementations, whose
+    ;; method bodies see those declarations in scope.
+    (tl-aldor-scope--walk-type (nth 1 node) globals env)
+    (let* ((within (nth 2 node))
+           (decls (tl-aldor-scope--declares within))
+           (entries
+            (apply #'append
+                   (mapcar (lambda (decl)
+                             (tl-aldor-scope--declaration-entries
+                              decl 'member tl-aldor-scope--self-domain))
+                           decls)))
+           (local (append entries env)))
+      (tl-aldor-scope--walk within local globals))
     (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals expected)))
    ((eq (car node) 'Add)
     ;; `(Add BASE BODY)': BASE, when present, is a domain expression or
@@ -1959,10 +3633,19 @@ it selects between overloads and types literal aggregates."
     (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals expected)))
    ((eq (car node) 'Extend)
     (tl-aldor-scope--walk (nth 1 node) env globals)
+    (when (nth 2 node)
+      (tl-aldor-scope--walk (nth 2 node) env globals))
     (tl-aldor-scope--note-type node (tl-aldor-scope--infer-type node env globals expected)))
-   ((memq (car node) '(Export Inline))
-    ;; Export lists and inline aliases are type-level declarations.
-    nil)
+   ((eq (car node) 'Inline)
+    ;; `inline from D': the library/domain name is a type-level target.
+    (when (and (nth 2 node) (not (tl-abn-node-p (nth 2 node) 'Nothing)))
+      (tl-aldor-scope--walk-type (nth 2 node) globals env)))
+   ((eq (car node) 'Export)
+    ;; `export from D': target and declared list are type-level.
+    (when (and (nth 2 node) (not (tl-abn-node-p (nth 2 node) 'Nothing)))
+      (tl-aldor-scope--walk-type (nth 2 node) globals env))
+    (when (and (nth 3 node) (not (tl-abn-node-p (nth 3 node) 'Nothing)))
+      (tl-aldor-scope--walk-type (nth 3 node) globals env)))
    ((eq (car node) 'Documented)
     (tl-aldor-scope--walk (nth 1 node) env globals expected))
    ((not (listp (cdr node))) nil)
@@ -1999,7 +3682,11 @@ ENV and GLOBALS resolve the element type names."
 
 (defun tl-aldor-scope--generator-source-params (gen env globals)
   "Return type substitution of the call producing generator GEN.
-The substitution is resolved under ENV and GLOBALS."
+The substitution maps the operation's written domain parameters to the
+actual argument types resolved under ENV and GLOBALS.  A call whose
+result names its parameterized domain without arguments (as `.. '
+returns `IntegerSegment') still supplies the domain argument through
+the instantiated scheme recorded in the selection substitution."
   (when (tl-abn-node-p gen 'Apply)
     (let* ((head (nth 1 gen))
            (name (tl-aldor-scope--id-name head))
@@ -2012,7 +3699,28 @@ The substitution is resolved under ENV and GLOBALS."
            (selected (and entries
                           (tl-aldor-scope--select-candidate
                            entries arg-types nil))))
-      (and selected (cdr selected)))))
+      (when selected
+        (let* ((subst (cdr selected))
+               (backmap (cdr (assq tl-aldor-scope--instantiated-vars-key
+                                   subst)))
+               (mapped
+                (cl-loop for cell in backmap
+                         for fresh = (car cell)
+                         for param = (cdr cell)
+                         for actual = (assq fresh subst)
+                         when actual
+                         collect (cons param (cdr actual))))
+               (fresh-names (mapcar #'car backmap))
+               (direct
+                (cl-loop for cell in subst
+                         when (and (symbolp (car cell))
+                                   (not (memq (car cell)
+                                              (list tl-aldor-scope--instantiated-type-key
+                                                    tl-aldor-scope--instantiated-vars-key)))
+                                   (not (memq (car cell) fresh-names))
+                                   (not (assq (car cell) mapped)))
+                         collect cell)))
+          (append mapped direct))))))
 
 (defun tl-aldor-scope--domain-generator-element (gen ty env globals)
   "Return the element type from a `generator' export matching TY.
@@ -2048,10 +3756,19 @@ arguments when TY names only the domain."
                            (tl-aldor-scope--candidate-score
                             entry (list ty) nil))))
             (when matched
-              (let* ((subst (append base-subst (cdr matched)))
+              (let* ((matched-subst (cdr matched))
+                     (backmap
+                      (cdr (assq tl-aldor-scope--instantiated-vars-key
+                                 matched-subst)))
+                     (fresh-bindings
+                      (cl-loop for cell in backmap
+                               for fresh = (car cell)
+                               for param = (cdr cell)
+                               for actual = (assq param base-subst)
+                               when actual collect (cons fresh (cdr actual))))
+                     (subst (append fresh-bindings base-subst matched-subst))
                      (chain (tl-aldor-scope--arrow-chain
-                             (tl-aldor-scope--subst-type
-                              (tl-aldor-scope--entry-type entry) subst)))
+                             (tl-aldor-scope--selected-type entry subst)))
                      (rtype (cdr chain))
                      (rhead (tl-aldor-scope--type-head-name rtype))
                      (rargs (tl-aldor-scope--type-args rtype)))
@@ -2080,6 +3797,41 @@ arguments when TY names only the domain."
           (tl-aldor-scope--domain-generator-element
            gen ty env globals))))))
 
+(defun tl-aldor-scope--generator-bindings (lhs gen env globals)
+  "Return the scope entries bound by generator LHS over GEN.
+A single loop variable receives the generator's element type; a
+parenthesised pattern `(k, v)' takes the component types of a tuple
+element and binds each component.  ENV and GLOBALS resolve GEN's
+element type."
+  (let* ((lhs0 (if (tl-abn-node-p lhs 'Free) (nth 1 lhs) lhs))
+         (type (tl-aldor-scope--generator-element-type gen env globals))
+         (targets (cond
+                   ((tl-abn-node-p lhs0 'Comma) (cdr lhs0))
+                   ((tl-abn-node-p lhs0 'Id) (list lhs0))
+                   (t nil)))
+         (components (if (cdr targets)
+                         (tl-aldor-scope--tuple-component-types type)
+                       nil)))
+    (delq nil
+          (mapcar
+           (lambda (target)
+             (let* ((id (if (tl-abn-node-p target 'Declare)
+                            (nth 1 target)
+                          target))
+                    (name (and (tl-abn-node-p id 'Id)
+                               (tl-abn-id-name id)))
+                    (ctype (cond
+                            ((and (tl-abn-node-p target 'Declare)
+                                  (nth 2 target))
+                             (nth 2 target))
+                            (components (pop components))
+                            (t type))))
+               (and name
+                    (tl-aldor-scope--entry
+                     name (tl-abn-id-srcpos id) ctype
+                     'value tl-aldor-scope--self-domain))))
+           targets))))
+
 (defun tl-aldor-scope--collect-env (iter env globals)
   "Return ENV extended with the loop variable bound by For ITER.
 This is the side-effect-free counterpart of `--bind-generator' for
@@ -2087,37 +3839,53 @@ type inference before the walk annotates the loop."
   (let* ((lhs0 (nth 1 iter))
          (lhs (if (tl-abn-node-p lhs0 'Free) (nth 1 lhs0) lhs0))
          (gen (nth 2 iter))
-         (name (and (tl-abn-node-p lhs 'Id) (tl-abn-id-name lhs)))
-         (type (tl-aldor-scope--generator-element-type gen env globals)))
-    (if name
-        (cons (tl-aldor-scope--entry
-               name (tl-abn-id-srcpos lhs) type
-               'value tl-aldor-scope--self-domain)
-              env)
-      env)))
+         (entries (tl-aldor-scope--generator-bindings
+                   lhs gen env globals)))
+    (append entries env)))
+
+(defun tl-aldor-scope--generator-targets (lhs)
+  "Return the Id targets in a generator LHS pattern."
+  (let (out)
+    (cl-labels ((walk (n)
+                  (when (tl-abn-node-p n 'Id)
+                    (push n out))
+                  (when (tl-abn-node-p n 'Declare)
+                    (walk (nth 1 n)))
+                  (when (tl-abn-node-p n 'Comma)
+                    (dolist (child (cdr n)) (walk child)))))
+      (walk (if (tl-abn-node-p lhs 'Free) (nth 1 lhs) lhs)))
+    (nreverse out)))
 
 (defun tl-aldor-scope--bind-generator (iter env globals)
   "Walk the For ITER and return ENV extended with its loop variable.
 The generator's element type types every reference to the variable in
-the loop body, so a selector such as `l.0' resolves to `apply$List'.
-GLOBALS resolves the type names in ITER."
+the loop body and filter, so a selector such as `l.0' resolves to
+`apply$List'.  GLOBALS resolves the type names in ITER."
   (let* ((lhs0 (nth 1 iter))
          (lhs (if (tl-abn-node-p lhs0 'Free) (nth 1 lhs0) lhs0))
          (gen (nth 2 iter))
          (filter (nth 3 iter)))
-    (tl-aldor-scope--walk lhs env globals)
     (tl-aldor-scope--walk gen env globals)
-    (when filter
-      (tl-aldor-scope--walk filter env globals))
-    (let* ((name (and (tl-abn-node-p lhs 'Id) (tl-abn-id-name lhs)))
-           (type (tl-aldor-scope--generator-element-type gen env globals)))
-      (if name
-          (let ((entry (tl-aldor-scope--entry
-                        name (tl-abn-id-srcpos lhs) type
-                        'value tl-aldor-scope--self-domain)))
-            (tl-aldor-scope--annotate lhs entry)
-            (cons entry env))
-        env))))
+    (let* ((entries (tl-aldor-scope--generator-bindings
+                     lhs gen env globals))
+           (local (append entries env))
+           (targets (tl-aldor-scope--generator-targets lhs)))
+      (dolist (entry entries)
+        (let ((id (cl-find-if
+                   (lambda (target)
+                     (and (eq (tl-aldor-id-name-safe target)
+                              (tl-aldor-scope--entry-name entry))
+                          (equal (tl-abn-id-srcpos target)
+                                 (tl-aldor-scope--entry-src entry))))
+                   targets)))
+          (when id
+            (tl-aldor-scope--annotate id entry)
+            (when (tl-aldor-scope--entry-type entry)
+              (tl-aldor-scope--note-type
+               id (tl-aldor-scope--entry-type entry))))))
+      (when filter
+        (tl-aldor-scope--walk filter local globals))
+      local)))
 
 ;;;###autoload
 (defun tl-aldor-scope-annotate (tree)
@@ -2130,14 +3898,23 @@ local type aliases; an Id with no recoverable type is left without one
 so the caller can refuse it instead of guessing.  Expression types that
 have no Id to hang a syme on are kept in
 `tl-aldor-scope--node-types' for the lowering that follows."
-  (let ((tree (tl-aldor-scope-canonicalize tree)))
+  (let* ((tree (tl-aldor-scope-canonicalize tree))
+         (tl-aldor-asy--fricas-p (tl-aldor-scope--fricas-tree-p tree)))
     (setq tl-aldor-scope--node-types (make-hash-table :test #'eq))
     (setq tl-aldor-scope--external-names (make-hash-table :test #'eq))
     (setq tl-aldor-scope--domain-values (make-hash-table :test #'eq))
     (setq tl-aldor-scope--domain-params (make-hash-table :test #'eq))
+    (setq tl-aldor-scope--unresolved nil)
+    (setq tl-aldor-scope--unresolved-seen (make-hash-table :test #'equal))
+    (setq tl-aldor-scope--syme-cache (make-hash-table :test #'equal))
+    (setq tl-aldor-scope--entry-cache (make-hash-table :test #'eq))
+    (setq tl-aldor-scope--fresh-counter 0)
+    (setq tl-aldor-scope--var-subst nil)
     (let* ((tl-aldor-scope--self-domain nil)
-           (globals (tl-aldor-scope--collect tree nil)))
-      (tl-aldor-scope--walk tree globals globals))
+           (globals (append (tl-aldor-scope--collect tree nil)
+                            (tl-aldor-scope--prelude-entries))))
+      (tl-aldor-scope--walk tree globals globals)
+      (tl-aldor-scope--compact-tree tree))
     tree))
 
 (provide 'termlisp-aldor-scope)

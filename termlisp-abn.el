@@ -11,11 +11,13 @@
 ;; directly, and keeps the tables for type lookups.
 ;;
 ;; A syme may also carry `exporter', `original', and `implicit' refs.
-;; Those index SYMES rather than SEFOS; `tl-abn-syme-ref' follows
-;; either kind, so a resolved symbol can be traced back to the
-;; declaration it was imported or copied from.  The refs stay raw in
-;; the tree because the same key means different tables in different
-;; positions; the accessors are the stable API.
+;; `type' and `exporter' are type expressions and index SEFOS;
+;; `original' and `implicit' are symbol entries and index SYMES.
+;; `tl-abn-syme-ref' follows either kind, so a resolved symbol can be
+;; traced back to the domain that exported it and the declaration it
+;; was copied from.  The refs stay raw in the tree because the same
+;; key means different tables in different positions; the accessors
+;; are the stable API.
 
 ;;; Code:
 
@@ -184,14 +186,15 @@ The type annotation is spliced from the sefo table of ABN."
 
 (defun tl-abn-syme-ref (abn syme key)
   "Return SYME's KEY annotation resolved through ABN.
-A `type' ref indexes the sefo table; every other ref (`exporter',
-`original', `implicit') indexes the syme table.  An unspliced
-annotation is returned as is, and nil means the key is absent."
+`type' and `exporter' are type-expression references and index the
+sefo table; `original' and `implicit' index the syme table.  An
+unspliced annotation is returned as is, and nil means the key is
+absent."
   (let ((cell (cdr (assq key syme))))
     (cond
      ((null cell) nil)
      ((and (consp cell) (eq (car cell) 'ref) (integerp (cdr cell)))
-      (let ((table (if (eq key 'type)
+      (let ((table (if (memq key '(type exporter))
                        (tl-abn-sefos abn)
                      (tl-abn-symes abn))))
         (if (< (cdr cell) (length table))
@@ -204,7 +207,9 @@ annotation is returned as is, and nil means the key is absent."
   (tl-abn-syme-ref abn syme 'original))
 
 (defun tl-abn-syme-exporter (abn syme)
-  "Return the syme that exported SYME in ABN, or nil."
+  "Return the exporting domain type of SYME in ABN, or nil.
+A reference ABN stores an index into the sefo table; a locally built
+syme may carry the domain type expression directly."
   (tl-abn-syme-ref abn syme 'exporter))
 
 (defun tl-abn-syme-srcpos (abn syme)

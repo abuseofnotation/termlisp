@@ -63,7 +63,28 @@
     (list 'Declare
           (tl-aldor-scope-test--type-name (nth 1 type))
           (tl-aldor-scope-test--type-name (nth 2 type))))
+   ((tl-abn-node-p type 'Comma)
+    (cons 'Comma
+          (mapcar #'tl-aldor-scope-test--type-name (cdr type))))
+   ((tl-abn-node-p type 'Define)
+    (list 'Define
+          (tl-aldor-scope-test--type-name (nth 1 type))
+          (tl-aldor-scope-test--type-name (nth 2 type))))
    (t type)))
+
+(defun tl-aldor-scope-test--fricas-tree (source)
+  "Parse, expand and annotate SOURCE as a FriCAS-including file.
+The temporary file supplies `#include \"fricas\"' support; the tree's
+own syme annotations do not refer to it afterwards."
+  (let ((file (make-temp-file "tl-scope-fricas-" nil ".as")))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert source))
+          (tl-aldor-scope-annotate
+           (tl-aldor-macro-expand
+            (tl-aldor-parse-file
+             file (list (tl-aldor-fricas-algebra-dir))))))
+      (delete-file file))))
 
 (ert-deftest tl-aldor-scope-infers-a-local-lambda-binding ()
   "A `+->' value gets its arrow type and its call gets the result."
@@ -567,7 +588,9 @@ name, and importing an instance replaces `T' and `%' with actuals."
   (let* ((dir (make-temp-file "tl-asy-test-" t))
          (tl-aldor-asy-roots (list dir))
          (tl-aldor-asy--index nil)
-         (tl-aldor-asy--params-index nil))
+         (tl-aldor-asy--params-index nil)
+         (tl-aldor-asy--declarations nil)
+         (tl-aldor-asy--original-types nil))
     (unwind-protect
         (progn
           (with-temp-file (expand-file-name "d.asy" dir)
@@ -612,6 +635,362 @@ name, and importing an instance replaces `T' and `%' with actuals."
       (delete-directory dir t)
       (setq tl-aldor-asy--index nil
             tl-aldor-asy--params-index nil))))
+
+(ert-deftest tl-aldor-scope-builds-aggregate-bracket-syme-graph ()
+  "A bracket literal gets aggregate-specific exporter and original symes.
+The exporter is the resolved aggregate type (even through a local
+alias), while the original declaration keeps `%' as its result."
+  (let* ((record-tree
+          (tl-aldor-scope-test--tree
+           (concat "g(): Integer == {\n"
+                   "  R == Record(a: Integer, b: Boolean);\n"
+                   "  r: R := [7, true];\n"
+                   "  r.a\n"
+                   "};")))
+         (record-abn (tl-abn--make :tree record-tree))
+         (record-bracket
+          (tl-aldor-scope-test--find
+           record-tree
+           (lambda (n)
+             (and (tl-abn-node-p n 'Apply)
+                  (tl-abn-node-p (nth 1 n) 'Id)
+                  (eq (tl-abn-id-name (nth 1 n)) 'bracket)))))
+         (record-syme (and record-bracket
+                           (tl-abn-id-syme (nth 1 record-bracket))))
+         (record-original
+          (and record-syme
+               (tl-abn-syme-original record-abn record-syme)))
+         (union-tree
+          (tl-aldor-scope-test--tree
+           (concat "g(): Boolean == {\n"
+                   "  local u: Union(i: Integer, b: Boolean) := [3];\n"
+                   "  u case i\n"
+                   "};")))
+         (union-abn (tl-abn--make :tree union-tree))
+         (union-bracket
+          (tl-aldor-scope-test--find
+           union-tree
+           (lambda (n)
+             (and (tl-abn-node-p n 'Apply)
+                  (tl-abn-node-p (nth 1 n) 'Id)
+                  (eq (tl-abn-id-name (nth 1 n)) 'bracket)))))
+         (union-syme (and union-bracket
+                          (tl-abn-id-syme (nth 1 union-bracket))))
+         (union-original
+          (and union-syme
+               (tl-abn-syme-original union-abn union-syme))))
+    (should record-syme)
+    (should (eq (tl-abn-syme-name record-syme) 'bracket))
+    (should (equal
+             (tl-aldor-scope-test--type-name
+              (tl-abn-syme-exporter record-abn record-syme))
+             '(Record (Declare a Integer) (Declare b Boolean))))
+    (let ((type (tl-aldor-scope-test--type-name
+                 (tl-abn-syme-type record-abn record-syme))))
+      (should (eq (car type) '->))
+      (should (equal (nth 2 type)
+                     '(Record (Declare a Integer) (Declare b Boolean)))))
+    (should record-original)
+    (should-not (assq 'srcpos record-original))
+    (let ((type (tl-aldor-scope-test--type-name
+                 (tl-abn-syme-type record-abn record-original))))
+      (should (eq (car type) '->))
+      (should (eq (nth 2 type) '%)))
+    (should union-syme)
+    (should (equal
+             (tl-aldor-scope-test--type-name
+              (tl-abn-syme-exporter union-abn union-syme))
+             '(Union (Declare i Integer) (Declare b Boolean))))
+    (let ((type (tl-aldor-scope-test--type-name
+                 (tl-abn-syme-type union-abn union-syme))))
+      (should (eq (car type) '->))
+      (should (equal (nth 2 type)
+                     '(Union (Declare i Integer) (Declare b Boolean)))))
+    (should union-original)
+    (let ((type (tl-aldor-scope-test--type-name
+                 (tl-abn-syme-type union-abn union-original))))
+      (should (eq (car type) '->))
+      (should (eq (nth 2 type) '%)))))
+
+(ert-deftest tl-aldor-scope-builds-fricas-prelude-and-integer-links ()
+  "FriCAS prelude names use their reference libraries and Integer links.
+`OutputForm', `Fraction' and `Table' are synthesized when the algebra
+directory has no summaries, `Enumeration(x)' binds its implicit type
+parameter, and `+' and `1' point at their archive originals while keeping
+the concrete `Integer' use-site type and exporter."
+  (let* ((tree
+          (tl-aldor-scope-test--fricas-tree
+           (concat "#include \"fricas\"\n"
+                   "f(x: Boolean, y: Integer, z: SingleInteger, w: List Integer): Integer == 0;\n"
+                   "g(a: MachineInteger, b: Float, c: DoubleFloat, d: String, e: Character): Integer == 0;\n"
+                   "h(a: Complex Integer, b: Record(x: Integer), c: Union(x: Integer), d: Cross(Integer, Integer)): Integer == 0;\n"
+                   "k(a: Type, b: Literal, c: Category, d: Enumeration(x), e: Generator Integer): Integer == 0;\n"
+                   "l(b: Machine, c: PrimitiveArray Integer, d: OutputForm, e: Fraction Integer): Integer == 0;\n"
+                   "m(a: Set Integer, b: Table(Integer, Integer)): Integer == 0;\n"
+                   "plusOne(x: Integer): Integer == x + 1;\n")))
+         (abn (tl-abn--make :tree tree))
+         (ids (tl-aldor-scope-test--ids tree)))
+    (should-not (tl-aldor-scope-unresolved))
+    (cl-flet ((lib-of (name)
+                (let* ((id (cl-find-if
+                            (lambda (id)
+                              (and (eq (tl-abn-id-name id) name)
+                                   (tl-abn-id-syme id)))
+                            ids))
+                       (syme (and id (tl-abn-id-syme id)))
+                       (exporter (and syme
+                                      (tl-abn-syme-exporter abn syme))))
+                  (and (consp exporter)
+                       (cdr (assq 'lib exporter))))))
+      (dolist (pair '(("Boolean" . "BOOLEAN.ao")
+                      ("Integer" . "axextend.ao")
+                      ("SingleInteger" . "axextend.ao")
+                      ("List" . "axextend.ao")
+                      ("MachineInteger" . "MINT.ao")
+                      ("Float" . "axlit.ao")
+                      ("DoubleFloat" . "axlit.ao")
+                      ("String" . "axlit.ao")
+                      ("Complex" . "COMPCAT.ao")
+                      ("Character" . "CHAR.ao")
+                      ("Record" . "lang.ao")
+                      ("Union" . "lang.ao")
+                      ("Cross" . "lang.ao")
+                      ("Type" . "lang.ao")
+                      ("Literal" . "lang.ao")
+                      ("Category" . "lang.ao")
+                      ("Enumeration" . "lang.ao")
+                      ("Generator" . "lang.ao")
+                      ("Machine" . "minimach.ao")
+                      ("PrimitiveArray" . "PRIMARR.ao")
+                      ("OutputForm" . "OUTFORM.ao")
+                      ("Fraction" . "AMR.ao")
+                      ("Set" . "SET.ao")
+                      ("Table" . "TABLE.ao")))
+        (should (equal (lib-of (intern (car pair))) (cdr pair)))))
+    (let ((x-id (cl-find-if
+                 (lambda (id)
+                   (and (eq (tl-abn-id-name id) 'x)
+                        (tl-abn-id-syme id)
+                        (eq (tl-aldor-scope-test--type-name
+                             (tl-abn-syme-type
+                              abn (tl-abn-id-syme id)))
+                            'Type)))
+                 ids)))
+      (should x-id))
+    (let* ((plus-id (cl-find-if
+                     (lambda (id)
+                       (and (eq (tl-abn-id-name id) '+)
+                            (tl-abn-id-syme id)))
+                     ids))
+           (plus-syme (and plus-id (tl-abn-id-syme plus-id)))
+           (plus-exporter
+            (and plus-syme (tl-abn-syme-exporter abn plus-syme)))
+           (plus-original
+            (and plus-syme (tl-abn-syme-original abn plus-syme)))
+           (one-id (cl-find-if
+                    (lambda (id)
+                      (and (eq (tl-abn-id-name id) (intern "1"))
+                           (tl-abn-id-syme id)))
+                    ids))
+           (one-syme (and one-id (tl-abn-id-syme one-id)))
+           (one-exporter
+            (and one-syme (tl-abn-syme-exporter abn one-syme)))
+           (one-original
+            (and one-syme (tl-abn-syme-original abn one-syme))))
+      (should plus-syme)
+      (should (tl-abn-node-p plus-exporter 'Id))
+      (should (eq (tl-abn-id-name plus-exporter) 'Integer))
+      (should (equal
+               (tl-aldor-scope-test--type-name
+                (tl-abn-syme-type abn plus-syme))
+               '(-> (Comma Integer Integer) Integer)))
+      (should plus-original)
+      (should (equal (cdr (assq 'lib plus-original)) "ABELSG.ao"))
+      (should (equal
+               (tl-aldor-scope-test--type-name
+                (tl-abn-syme-type abn plus-original))
+               '(-> (Comma % %) %)))
+      (should one-syme)
+      (should (tl-abn-node-p one-exporter 'Id))
+      (should (eq (tl-abn-id-name one-exporter) 'Integer))
+      (should (equal
+               (tl-aldor-scope-test--type-name
+                (tl-abn-syme-type abn one-syme))
+               'Integer))
+      (should one-original)
+      (should (equal (cdr (assq 'lib one-original)) "MAGMAWU.ao"))
+      (should (equal
+               (tl-aldor-scope-test--type-name
+                (tl-abn-syme-type abn one-original))
+               '%)))))
+
+(ert-deftest tl-aldor-scope-reports-unresolved-names-without-interning ()
+  "Bare and applied unknown names are recorded with positions and no syme."
+  (let* ((tree (tl-aldor-scope-test--tree
+                (concat "g(): Integer == missing;\n"
+                        "h(): Integer == missing 2;")))
+         (unresolved (tl-aldor-scope-unresolved))
+         (missing-ids
+          (cl-remove-if-not
+           (lambda (id) (eq (tl-abn-id-name id) 'missing))
+           (tl-aldor-scope-test--ids tree))))
+    (should (= 2 (length unresolved)))
+    (should (equal (mapcar #'car unresolved) '(missing missing)))
+    (should (equal (mapcar (lambda (entry) (nth 1 (nth 1 entry)))
+                           unresolved)
+                   '(1 2)))
+    (dolist (entry unresolved)
+      (should (equal (nth 0 (nth 1 entry)) "<t>")))
+    (should (= 2 (length missing-ids)))
+    (dolist (id missing-ids)
+      (should-not (tl-abn-id-syme id)))))
+
+(ert-deftest tl-aldor-scope-sees-block-imports-throughout-block ()
+  "A block-level import is visible before and after its text.
+A local declaration of the same name still shadows the imported member."
+  (let* ((tree
+          (tl-aldor-scope-test--tree
+           (concat "D: with { foo: Integer -> Integer; val: Integer } == add {\n"
+                   "  foo(x: Integer): Integer == x;\n"
+                   "  val: Integer == 7;\n"
+                   "};\n"
+                   "before(): Integer == {\n"
+                   "  local x: Integer := foo 1;\n"
+                   "  import from D;\n"
+                   "  x\n"
+                   "};\n"
+                   "after(): Integer == {\n"
+                   "  import from D;\n"
+                   "  foo 2\n"
+                   "};\n"
+                   "shadow(): Integer == {\n"
+                   "  local val: Integer := 5;\n"
+                   "  import from D;\n"
+                   "  val\n"
+                   "};")))
+         (abn (tl-abn--make :tree tree))
+         (ids (tl-aldor-scope-test--ids tree))
+         (foo-before
+          (cl-find-if
+           (lambda (id)
+             (and (eq (tl-abn-id-name id) 'foo)
+                  (equal (nth 1 (tl-abn-id-srcpos id)) 6)))
+           ids))
+         (foo-after
+          (cl-find-if
+           (lambda (id)
+             (and (eq (tl-abn-id-name id) 'foo)
+                  (equal (nth 1 (tl-abn-id-srcpos id)) 12)))
+           ids))
+         (val-use
+          (cl-find-if
+           (lambda (id)
+             (and (eq (tl-abn-id-name id) 'val)
+                  (equal (nth 1 (tl-abn-id-srcpos id)) 17)))
+           ids)))
+    (should-not (tl-aldor-scope-unresolved))
+    (dolist (use (list foo-before foo-after))
+      (should use)
+      (let* ((syme (tl-abn-id-syme use))
+             (exporter (and syme (tl-abn-syme-exporter abn syme))))
+        (should syme)
+        (should (eq (cdr (assq 'domain syme)) 'd))
+        (should (equal
+                 (tl-aldor-scope-test--type-name
+                  (tl-abn-syme-type abn syme))
+                 '(-> Integer Integer)))
+        (should (tl-abn-node-p exporter 'Id))
+        (should (eq (tl-abn-id-name exporter) 'd))))
+    (should val-use)
+    (let ((syme (tl-abn-id-syme val-use)))
+      (should syme)
+      (should-not (eq (cdr (assq 'domain syme)) 'd))
+      (should (equal
+               (tl-aldor-scope-test--type-name
+                (tl-abn-syme-type abn syme))
+               'Integer)))))
+
+(ert-deftest tl-aldor-scope-unifies-parameters-and-checks-occurs ()
+  "Parameter unification solves variables, rejects cycles and conflicts.
+The domain-parameter binding path substitutes a fresh instance with
+its actual argument and reports a contradiction as the match-fail symbol."
+  (let* ((tl-aldor-scope--domain-params (make-hash-table :test #'eq))
+         (tl-aldor-scope--self-domain nil)
+         (entry (tl-aldor-scope--entry 'f nil nil 'import 'd))
+         (t-id (tl-abn-id 't))
+         (int (tl-abn-id 'Integer))
+         (bool (tl-abn-id 'Boolean))
+         (list-t (list 'Apply (tl-abn-id 'List) t-id))
+         (list-int (list 'Apply (tl-abn-id 'List) int))
+         (pair (lambda (a b)
+                 (list 'Apply (tl-abn-id 'Cross) a b))))
+    (puthash 'd '(t) tl-aldor-scope--domain-params)
+    (let ((subst (tl-aldor-scope--unify-types t-id int entry nil)))
+      (should subst)
+      (should (equal (tl-aldor-scope-test--type-name
+                      (cdr (assq 't subst)))
+                     'Integer)))
+    (should-not (tl-aldor-scope--unify-types t-id list-t entry nil))
+    (let ((subst (tl-aldor-scope--unify-types
+                  list-t list-int entry nil)))
+      (should subst)
+      (should (equal (tl-aldor-scope-test--type-name
+                      (cdr (assq 't subst)))
+                     'Integer)))
+    (should-not (tl-aldor-scope--unify-types
+                 (funcall pair t-id t-id)
+                 (funcall pair int bool)
+                 entry nil))
+    (should (tl-aldor-scope--type-occurs-p 't list-t nil))
+    (should-not (tl-aldor-scope--type-occurs-p 't list-int nil))
+    (let* ((dom-entry
+            (tl-aldor-scope--entry
+             'id nil
+             (list 'Apply (tl-abn-id '->)
+                   (tl-abn-id 't) (tl-abn-id 't))
+             'import 'd)))
+      (puthash 'd '(t) tl-aldor-scope--domain-params)
+      (let* ((scheme (tl-aldor-scope--instantiate-entry-scheme dom-entry))
+             (subst (list
+                     (cons tl-aldor-scope--instantiated-type-key
+                           (car scheme))
+                     (cons tl-aldor-scope--instantiated-vars-key
+                           (cdr scheme))))
+             (actual (list 'Apply (tl-abn-id 'd) int))
+             (bound (tl-aldor-scope--bind-domain-params
+                     actual dom-entry subst)))
+        (should bound)
+        (should-not (eq bound 'tl-aldor-scope--match-fail))
+        (should (equal
+                 (tl-aldor-scope-test--type-name
+                  (tl-aldor-scope--selected-type dom-entry bound))
+                 '(-> Integer Integer)))
+        (let ((conflict (list 'Apply (tl-abn-id 'd) bool)))
+          (should (eq (tl-aldor-scope--bind-domain-params
+                       conflict dom-entry bound)
+                      'tl-aldor-scope--match-fail)))))))
+
+(ert-deftest tl-aldor-scope-instantiates-parameterized-member-types ()
+  "An imported parameterized domain substitutes a member's type."
+  (let* ((tree
+          (tl-aldor-scope-test--tree
+           (concat "P(T: Type): with { id: T -> T; } == add { id(x: T): T == x };\n"
+                   "g(n: Integer): Integer == {\n"
+                   "  import from P Integer;\n"
+                   "  id n\n"
+                   "};")))
+         (abn (tl-abn--make :tree tree))
+         (use (cl-find-if
+               (lambda (id)
+                 (and (eq (tl-abn-id-name id) 'id)
+                      (equal (nth 1 (tl-abn-id-srcpos id)) 4)))
+               (tl-aldor-scope-test--ids tree)))
+         (syme (and use (tl-abn-id-syme use))))
+    (should syme)
+    (should (equal
+             (tl-aldor-scope-test--type-name
+              (tl-abn-syme-type abn syme))
+             '(-> Integer Integer)))))
 
 (provide 'aldor-scope-test)
 ;;; aldor-scope-test.el ends here

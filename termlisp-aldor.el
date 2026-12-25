@@ -1119,15 +1119,27 @@ conversion such as `char' find the domain it returns."
         nil)
        (t (or resolved fallback))))))
 
+(defun tl-aldor--member-selection-p (node)
+  "Return non-nil when NODE is `(Apply DOMAIN OP)' selecting OP.
+The parser spells `D.op' as an Apply of the domain expression to an
+Id operation.  A call keeps the selection as its head, so a nested
+application `(Apply (Apply D op) arg)' is an application of the
+selected value, not a selection of `arg' from `D.op'."
+  (and (tl-abn-node-p node 'Apply)
+       (= (length (cdr node)) 2)
+       (tl-abn-node-p (nth 2 node) 'Id)
+       (not (tl-aldor--member-selection-p (nth 1 node)))))
+
 (defun tl-aldor--qualified-target (abn head &optional arity)
   "Return the emitted operation name for a qualified HEAD, or nil.
 ABN holds the resolved tables.  ARITY picks an overload when the
 qualified domain defines the operation more than once.
-HEAD is `(Qualify OP DOMAIN)'; the qualifier names the instance whose
-operation OP is meant, either an imported one or a domain the program
-defines."
-  (let* ((base (nth 1 head))
-         (qual (nth 2 head))
+HEAD is `(Qualify OP DOMAIN)' or `(Apply DOMAIN OP)'; the qualifier
+names the instance whose operation OP is meant, either an imported one
+or a domain the program defines."
+  (let* ((selection (tl-aldor--member-selection-p head))
+         (base (if selection (nth 2 head) (nth 1 head)))
+         (qual (if selection (nth 1 head) (nth 2 head)))
          (op (and (tl-abn-node-p base 'Id) (tl-abn-id-name base)))
          (key (and op (tl-aldor--type-key abn qual)))
          (qname (if (consp key) (car key) key))
@@ -1568,7 +1580,14 @@ without guessing.  Those are refused by name and position instead."
                       (mapc #'walk (cdr node)))
                      (t (mapc #'walk (cdr node)))))))
       (walk tree))
-    found))
+    (or found
+        ;; A bare unresolved name has no application to flag, but the
+        ;; scope pass recorded it with its source position.  Never let
+        ;; lowering silently intern it as a fresh binding.
+        (let ((unresolved (tl-aldor-scope-unresolved)))
+          (and unresolved
+               (cons (car (car unresolved))
+                     (cadr (car unresolved))))))))
 
 (defun tl-aldor--lower-builtin-file (as-file library)
   "Lower AS-FILE through the built-in parser for LIBRARY.
@@ -2490,10 +2509,12 @@ propagates to the enclosing try."
         (list 'UnwindProtect protected cleanup)
       protected)))
 
-(defun tl-aldor--lower-expr (abn expr env)
+(defun tl-aldor--lower-expr (abn expr env &optional expected)
   "Lower expression EXPR to a termlisp form.
 ABN is the enclosing `tl-abn'; ENV is an alist mapping names in scope
-to their lowered substitution forms (parameters map to themselves)."
+to their lowered substitution forms (parameters map to themselves).
+EXPECTED, when given, is the type expression the surrounding context
+expects, used to disambiguate overloaded operations by result type."
   (unless (consp expr)
     (signal 'termlisp-aldor-error
             (list (format "Not an expression: %S" expr))))
@@ -2510,7 +2531,7 @@ to their lowered substitution forms (parameters map to themselves)."
     ('Or (cons 'or (mapcar (lambda (e) (tl-aldor--lower-expr abn e env))
                            (cdr expr))))
     ('If (tl-aldor--lower-if abn expr env))
-    ('Apply (tl-aldor--lower-apply abn expr env))
+    ('Apply (tl-aldor--lower-apply abn expr env expected))
     ('Lambda (tl-aldor--lower-lambda abn expr env))
     ('Label (tl-aldor--lower-expr abn (nth 2 expr) env))
     ;; `x$T', `x::T', `x@T', `x pretend T': representation-preserving
@@ -2871,9 +2892,14 @@ payload expression itself (a literal, say) carries no type."
                              (tl-aldor--sefo-head-name abn (nth 2 d)))))))
 
 (defun tl-aldor--syme-owner-sefo (abn syme)
-  "Return the type sefo of the domain exporting SYME, or nil."
-  (let ((cell (tl-aldor--syme-ref-cell syme 'exporter)))
-    (and cell (aref (tl-abn-sefos abn) (cdr cell)))))
+  "Return the type sefo of the domain exporting SYME, or nil.
+A reference ABN stores an index into the sefo table; the built-in
+scope pass writes the domain type expression (or an archive library
+cell for a prelude name) directly."
+  (let ((owner (and syme (tl-abn-syme-exporter abn syme))))
+    (and (consp owner)
+         (symbolp (car owner))
+         owner)))
 
 (defun tl-aldor--resolve-type-alias (abn ty)
   "Follow Id type aliases in TY until a structural type is reached."
@@ -3008,8 +3034,7 @@ a literal selects the branch named after its default type."
   "Return the branch tag name of a union bracket head SYME.
 SYM is exported by the union type OWNER; the branch is the name of the
 first parameter of the bracket function's original (per-branch) type."
-  (let* ((orig-cell (tl-aldor--syme-ref-cell syme 'original))
-         (orig (and orig-cell (aref (tl-abn-symes abn) (cdr orig-cell))))
+  (let* ((orig (tl-abn-syme-original abn syme))
          (orig-type (and orig (tl-abn-syme-type abn orig)))
          (tag (car (tl-aldor--fun-param-names abn orig-type))))
     (unless (and tag (tl-aldor--sefo-declares owner))
@@ -3163,8 +3188,11 @@ a literal nil."
            ,(if then (tl-aldor--lower-expr abn then env) nil)
          ,(if else (tl-aldor--lower-expr abn else env) nil)))))
 
-(defun tl-aldor--lower-apply (abn node env)
-  "Lower |Apply| NODE given environment ENV."
+(defun tl-aldor--lower-apply (abn node env &optional expected)
+  "Lower |Apply| NODE given environment ENV.
+EXPECTED, when given, is the type expression the surrounding context
+expects from the result, which selects an overloaded operation by its
+result type."
   (let ((kids (cdr node)))
     (when (null kids)
       (signal 'termlisp-aldor-error '("apply without a function")))
@@ -3202,14 +3230,17 @@ a literal nil."
                  (not (eq head-ty-name '->))
                  (tl-aldor--domain-value-call-target head-ty-name
                                                      head-name)))
+           (ptypes (and head-ty
+                        (tl-aldor--fun-param-types abn head-ty)))
            (arg-types
             (mapcar (lambda (arg)
                       (let ((ty (tl-aldor--expr-type-sefo abn arg)))
                         (and ty (tl-aldor--type-node-key ty abn))))
                     args))
            (result-name
-            (let ((ty (tl-aldor--expr-type-sefo abn node)))
-              (and ty (tl-aldor--sefo-head-name abn ty))))
+            (or (and expected (tl-aldor--sefo-head-name abn expected))
+                (let ((ty (tl-aldor--expr-type-sefo abn node)))
+                  (and ty (tl-aldor--sefo-head-name abn ty)))))
            (target (cond ((and head-id-p
                                (or (null head-ty)
                                    (eq head-ty-name '->))
@@ -3217,11 +3248,21 @@ a literal nil."
                                                     head-param-name
                                                     arg-types
                                                     result-name)))
-                         ((tl-abn-node-p head 'Qualify)
+                         ((or (tl-abn-node-p head 'Qualify)
+                              (tl-aldor--member-selection-p head))
                           (tl-aldor--qualified-target
                            abn head (length args)))))
            (projection (tl-aldor--try-projection abn node env)))
         (cond
+         ;; `D.op' used as a value selects the domain's operation.
+         ((and (tl-aldor--member-selection-p node)
+               (let ((selection-target
+                      (tl-aldor--qualified-target abn node)))
+                 (and selection-target
+                      (setq target selection-target)
+                      (setq args nil)
+                      t)))
+          target)
          ;; Applying a domain value, `r(args)': call the domain's
          ;; `apply' operation with the value as first argument.
          (value-apply
@@ -3236,15 +3277,13 @@ a literal nil."
           (cons target
                 (cl-loop for arg in args
                          for i from 0
-                         for pt = (nth i (and head-ty
-                                             (tl-aldor--fun-param-types
-                                              abn head-ty)))
+                         for pt = (nth i ptypes)
                          collect
                          (if (and pt
                                   (eq (tl-aldor--sefo-head-name abn pt)
                                       'Generator))
                              (tl-aldor--lower-expr-gen abn arg env)
-                           (tl-aldor--lower-expr abn arg env)))))
+                           (tl-aldor--lower-expr abn arg env pt)))))
          ;; `op(args)$v' with V a value (a `with' parameter) is a
          ;; dynamic method of V's runtime type, not a statically known
          ;; domain operation, so it keeps its bare name.
@@ -3334,7 +3373,7 @@ a literal nil."
        ((and (eq head-name 'bracket) (eq owner-name 'Union))
         (let* ((declares (tl-aldor--sefo-declares owner))
                (idx (or (and head-syme
-                             (tl-aldor--syme-ref-cell head-syme 'original)
+                             (tl-abn-syme-original abn head-syme)
                              (tl-aldor--decl-index
                               abn declares
                               (tl-aldor--union-bracket-tag
@@ -3476,9 +3515,7 @@ a literal nil."
               (cons (cdr (assoc (symbol-name head-name) tl-aldor--ops))
                     (mapcar (lambda (a) (tl-aldor--lower-expr abn a env))
                             args))
-            (let* ((ptypes (and head-ty
-                                (tl-aldor--fun-param-types abn head-ty)))
-                   (operand-target
+            (let* ((operand-target
                     (and head-id-p
                          (tl-aldor--operand-op-target
                           abn args head-name (length args)))))
@@ -3494,7 +3531,7 @@ a literal nil."
                                       (eq (tl-aldor--sefo-head-name abn pt)
                                           'Generator))
                                  (tl-aldor--lower-expr-gen abn arg env)
-                               (tl-aldor--lower-expr abn arg env)))))))))))
+                               (tl-aldor--lower-expr abn arg env pt)))))))))))
 
 (defun tl-aldor--lower-lambda (abn lambda env)
   "Lower expression LAMBDA given environment ENV."

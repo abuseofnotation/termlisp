@@ -3,17 +3,18 @@
 This is the project's non-code record: the gates a change must hold, the
 decisions that are settled, and a compact summary of the work that brought
 the tree here.  The long round-by-round narratives live in git history.
-The source-level macro expansion, written-type, `.asy` export-binding
-and corpus lowering halves of the front-end plan are implemented; what
-remains is `.ao` archive bodies, general unification and a few lowering
-corners.  Everything landed is pinned by the gates below.  New work
-should be added beside the open items with its acceptance criteria.
+The source-level macro expansion, written-type, `.asy` export-binding,
+inference and corpus lowering halves of the front-end plan are
+implemented; what remains is `.ao` archive bodies and refusal of the
+constructs outside the supported subset.  Everything landed is pinned
+by the gates below.  New work should be added beside the open items
+with its acceptance criteria.
 
 ## Standing gates
 
 Every committed tree is expected to pass:
 
-- `make test` — the full ERT suite, currently 1211/1211.
+- `make test` — the full ERT suite, currently 1219/1219.
 - `make gates` — the remaining gates in one command: 0 byte-compile
   warnings, no new normalized checkdoc warning against
   `test/checkdoc-baseline.txt`, the Emacs reader accepts every library
@@ -333,13 +334,18 @@ Status of the B and C tracks:
   parameter, local and top-level types, local type aliases, lambda and
   application result types, and the type of a bracket value from its
   declaration; those types feed the five lowering sites inventoried
-  below.  It does not perform general unification or rebuild the
-  reference reader's `exporter`/`original` links; `import from`,
-  parameterized domain instantiation and the reference's limited
-  record/union bracket forms are resolved from the declarations
-  instead.  An application whose head still has no recoverable type is
+  below.  It reconstructs the reference reader's `exporter`/`original`
+  links, resolves `import from` (block-wide while local declarations
+  shadow), qualified `D.op`/`op$D` selections, parameterized domain
+  instantiation and the FriCAS prelude/library mapping from installed
+  `.asy` summaries.  Member schemes are instantiated and matched with
+  structural unification and an occurs check, overloads are scored, and
+  aggregate bracket values get dedicated `original`/`exporter` symes.
+  An unresolved name is recorded with its source position and never
+  interned; an application whose head still has no recoverable type is
   refused by name and position (`tl-aldor--builtin-type-dependency`),
-  never guessed.
+  and constructs outside the supported subset are refused rather than
+  guessed.
 - **B5 -- full differential corpus.**  Complete for both the parse tree
   and the lowered forms.  `tl-aldor-parse-sexpr` equals `aldor -Fap` on
   all 88 corpus files, and `make corpus` reports the first difference
@@ -369,11 +375,13 @@ Status of the B and C tracks:
   a `D has C` test, `extend D == add`, multi-clause literal patterns,
   `#include "fricas"` (whole expanded tree, not just positions) and
   `+->*`.  The scope regressions also pin local alias lookup, numeric
-  literal defaulting, import shadowing, Union branch imports, bracket
-  expectations, tuple and condition assignments, Cross inference,
-  overload scoring and generator element types.  The remaining
-  differences are `.ao`-only bodies and general unification, not the
-  syntax.
+  literal defaulting, import shadowing, block-level import visibility,
+  Union branch imports, bracket expectations and their dedicated syme
+  graph, tuple and condition assignments, Cross inference, overload
+  scoring, generator element types, FriCAS prelude names and `Integer`
+  archive links, structural unification/occurs checks, and unresolved
+  name positions.  The remaining differences are `.ao`-only bodies and
+  constructs outside the supported subset, not the syntax.
 - **C5 -- corpus lowering target.**  `make corpus` parses all 88
   files, runs macro expansion, scope annotation, lowering, emission and
   byte-compilation in process, and reports every refused file by stage

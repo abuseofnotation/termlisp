@@ -387,6 +387,76 @@ path lowers and runs the application without falling back."
       (ignore-errors (delete-file el-file))
       (delete-file as-file))))
 
+(ert-deftest tl-aldor-builtin-lowers-direct-domain-selections ()
+  "Qualified and direct domain selections lower through the domain cell.
+`(foo n)$D' and `k$D' are valid reference syntax and match `-Fabn'.
+The direct `D.foo n' spelling is rejected by the reference reader, but
+the built-in path still resolves it to `foo$D' instead of mistaking the
+application argument for a selected member."
+  (skip-unless (tl-aldor-available-p))
+  (let ((qualified
+         (tl-aldor-builtin-test--write
+          (concat "#include \"fricas\"\n"
+                  "import from Integer;\n"
+                  "D: with { foo: Integer -> Integer; k: Integer } == add {\n"
+                  "  foo(x: Integer): Integer == x + 1;\n"
+                  "  k: Integer == 4;\n"
+                  "};\n"
+                  "qualFoo(n: Integer): Integer == (foo n)$D;\n"
+                  "qualK(): Integer == k$D;\n")))
+        (direct
+         (tl-aldor-builtin-test--write
+          (concat "#include \"fricas\"\n"
+                  "import from Integer;\n"
+                  "D: with { foo: Integer -> Integer } == add {\n"
+                  "  foo(x: Integer): Integer == x + 1;\n"
+                  "};\n"
+                  "callFoo(n: Integer): Integer == D.foo n;\n"))))
+    (unwind-protect
+        (progn
+          (let ((forms (tl-aldor-builtin-test--builtin-forms qualified)))
+            (should (equal forms
+                           '((define (foo$d x) (+ x 1))
+                             (define k$d 4)
+                             (define (qualFoo n) (foo$d n))
+                             (define (qualK) k$d))))
+            (should (equal forms
+                           (tl-aldor-builtin-test--reference-forms
+                            qualified))))
+          (should (equal (tl-aldor-builtin-test--builtin-forms direct)
+                         '((define (foo$d x) (+ x 1))
+                           (define (callFoo n) (foo$d n))))))
+      (delete-file qualified)
+      (delete-file direct))))
+
+(ert-deftest tl-aldor-builtin-reports-unresolved-name-position ()
+  "An unknown name is refused with its file position and left uninterned.
+Both a bare identifier and an application report the same source
+position, and the message names the missing symbol instead of guessing
+a binding."
+  (let ((bodies '("g(): Integer == missing;"
+                  "h(): Integer == missing 2;")))
+    (dolist (body bodies)
+      (let ((as-file
+             (tl-aldor-builtin-test--write
+              (concat "#include \"fricas\"\n" body "\n"))))
+        (unwind-protect
+            (let ((message
+                   (condition-case err
+                       (progn
+                         (tl-aldor-compile-file
+                          as-file :parser 'builtin :fallback nil
+                          :library "fricas")
+                         nil)
+                     (termlisp-aldor-error
+                      (error-message-string err)))))
+              (should message)
+              (should (string-match-p "inferred syme type" message))
+              (should (string-match-p "|missing|" message))
+              (should (string-match-p (regexp-quote as-file) message))
+              (should (string-match-p ":2:16" message)))
+          (delete-file as-file))))))
+
 (ert-deftest tl-aldor-builtin-refuses-untyped-application ()
   "An application whose head has no recoverable type is refused.
 Nothing is guessed silently: with `:fallback t' the reference compiler
